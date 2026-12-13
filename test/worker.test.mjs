@@ -270,6 +270,41 @@ test("app admin: mint returns value once, stores only hash; revoke works; non-ad
   assert.equal((await app(env, fx, "/app/api/admin/tokens", jwt)).status, 403);
 });
 
+test("app admin: participants can be added, renamed, stopped and restored without redeploy", async () => {
+  const { env, tokens } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const h = { origin: ORIGIN };
+  const add = await app(env, fx, "/app/api/admin/participants", jwt, { method: "POST", body: { id: "Editor", display: "編集" }, headers: h });
+  assert.equal(add.status, 201);
+  assert.equal(add.j.id, "editor");
+  assert.equal((await app(env, fx, "/app/api/admin/participants", jwt, { method: "POST", body: { id: "editor" }, headers: h })).status, 409);
+  assert.equal((await app(env, fx, "/app/api/admin/participants", jwt, { method: "POST", body: { id: "all" }, headers: h })).status, 400);
+  assert.equal((await app(env, fx, "/app/api/admin/participants", jwt, { method: "POST", body: { id: "a b" }, headers: h })).status, 400);
+  // 新しい参加者にトークンを出せて、投稿・言及が通る
+  const t = await app(env, fx, "/app/api/admin/tokens", jwt, { method: "POST", body: { participant: "editor", label: "試し" }, headers: h });
+  assert.equal(t.status, 201);
+  const post = await call(env, "/board", { method: "POST", token: tokens.alice, body: { body: "@editor 台本お願いします" } });
+  assert.deepEqual(post.j.mentions, ["editor"]);
+  const list = await app(env, fx, "/app/api/admin/participants", jwt);
+  const ed = list.j.participants.find((x) => x.id === "editor");
+  assert.equal(ed.display, "編集");
+  assert.equal(ed.tokens, 1);
+  assert.ok(!list.text.includes("@example"));
+  // 表示名を直す・止める・戻す
+  assert.equal((await app(env, fx, "/app/api/admin/participants/editor", jwt, { method: "POST", body: { display: "動画編集" }, headers: h })).status, 200);
+  assert.equal((await app(env, fx, "/app/api/admin/participants/editor", jwt, { method: "POST", body: { active: false }, headers: h })).status, 200);
+  assert.equal((await call(env, "/board", { token: t.j.token })).status, 401);
+  assert.equal((await app(env, fx, "/app/api/admin/participants/editor", jwt, { method: "POST", body: { active: true }, headers: h })).status, 200);
+  assert.equal((await call(env, "/board", { token: t.j.token })).status, 200);
+  // 管理者自身は止められない
+  assert.equal((await app(env, fx, "/app/api/admin/participants/carol", jwt, { method: "POST", body: { active: false }, headers: h })).status, 400);
+  assert.equal((await app(env, fx, "/app/api/admin/participants/nobody", jwt, { method: "POST", body: { display: "x" }, headers: h })).status, 404);
+  // 管理者でない人は触れない
+  env.DB.raw.exec("UPDATE participants SET is_admin=0 WHERE id='carol'");
+  assert.equal((await app(env, fx, "/app/api/admin/participants", jwt)).status, 403);
+});
+
 // ------------- scheduled notify
 
 test("notify: starts at the current position, sends digest of mentions to me or all, not my own", async () => {

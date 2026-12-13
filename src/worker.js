@@ -830,6 +830,56 @@ async function unpinPost(env, who, id) {
 
 // ---------------------------------------------------------------- admin (tokens, via /app only)
 
+// 参加者の追加・表示名・止める/戻す(/app の管理者だけ)。消さない(投稿の author が参照する)。
+const RESERVED_IDS = new Set(["all", "admin", "me", "everyone", "here"]);
+
+async function listParticipants(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT p.id, p.display, p.is_admin, p.active, p.created_at,
+            (p.access_email IS NOT NULL) AS browser,
+            (SELECT COUNT(*) FROM tokens t WHERE t.participant = p.id) AS tokens,
+            (SELECT COUNT(*) FROM oauth_grants g WHERE g.participant = p.id AND g.revoked_at IS NULL) AS grants,
+            (SELECT MAX(created_at) FROM posts x WHERE x.author = p.id) AS last_post
+       FROM participants p ORDER BY p.active DESC, p.created_at, p.id`,
+  ).all();
+  return json({ participants: results });
+}
+
+async function addParticipant(env, actor, body) {
+  const id = String(body.id || "").trim().toLowerCase();
+  const display = String(body.display || "").trim().slice(0, 40) || id;
+  if (!ID_RE.test(id)) return err(400, "bad_id", "id は英小文字・数字・_ と - で32字まで");
+  if (RESERVED_IDS.has(id)) return err(400, "reserved_id", "その id は予約語です");
+  if (/[\u0000-\u001f]/.test(display)) return err(400, "bad_display", "display has control characters");
+  const have = await env.DB.prepare("SELECT id, active FROM participants WHERE id = ?").bind(id).first();
+  if (have) return err(409, "exists", have.active ? "その id はもうあります" : "その id は止めてあります。「戻す」で使えます");
+  await env.DB.prepare("INSERT INTO participants(id, display, is_admin, active, created_at) VALUES (?, ?, 0, 1, ?)")
+    .bind(id, display, nowIso())
+    .run();
+  log("participant_add", { id, by: actor });
+  return json({ id, display, active: 1 }, 201);
+}
+
+async function updateParticipant(env, actor, id, body) {
+  const have = await env.DB.prepare("SELECT id, is_admin, active FROM participants WHERE id = ?").bind(id).first();
+  if (!have) return err(404, "no_participant", "no such participant");
+  const sets = [], args = [];
+  if (body.display !== undefined) {
+    const d = String(body.display).trim().slice(0, 40);
+    if (!d || /[\u0000-\u001f]/.test(d)) return err(400, "bad_display", "display is empty or has control characters");
+    sets.push("display = ?"); args.push(d);
+  }
+  if (body.active !== undefined) {
+    const a = body.active ? 1 : 0;
+    if (!a && (id === actor || have.is_admin)) return err(400, "cannot_deactivate", "管理者は止められません");
+    sets.push("active = ?"); args.push(a);
+  }
+  if (!sets.length) return err(400, "nothing_to_change", "display か active を渡してください");
+  await env.DB.prepare(`UPDATE participants SET ${sets.join(", ")} WHERE id = ?`).bind(...args, id).run();
+  log("participant_update", { id, by: actor, fields: sets.map((x) => x.split(" ")[0]) });
+  return json({ id, ...(body.display !== undefined ? { display: args[0] } : {}), ...(body.active !== undefined ? { active: body.active ? 1 : 0 } : {}) });
+}
+
 async function listTokens(env) {
   const { results } = await env.DB.prepare(
     "SELECT id, participant, label, created_at, last_used_at FROM tokens WHERE revoked_at IS NULL ORDER BY id",
@@ -2474,6 +2524,18 @@ async function handleAdmin(env, req, url, who) {
     if (j.error) return err(400, "bad_request", j.error);
     return mintToken(env, who.participant, j.value || {});
   }
+  if (p === "/participants" && req.method === "GET") return listParticipants(env);
+  if (p === "/participants" && req.method === "POST") {
+    const j = await readJson(req);
+    if (j.error) return err(400, "bad_request", j.error);
+    return addParticipant(env, who.participant, j.value || {});
+  }
+  const pu = /^\/participants\/([a-z0-9_-]{1,32})$/.exec(p);
+  if (pu && req.method === "POST") {
+    const j = await readJson(req);
+    if (j.error) return err(400, "bad_request", j.error);
+    return updateParticipant(env, who.participant, pu[1], j.value || {});
+  }
   if (p === "/grants" && req.method === "GET") return listGrants(env);
   const g = /^\/grants\/([A-Za-z0-9_-]{1,40})\/revoke$/.exec(p);
   if (g && req.method === "POST") {
@@ -2676,7 +2738,9 @@ details{margin:12px 0}table{border-collapse:collapse;width:100%;font-size:13px}t
 <form id="f"><p id="replybox" class="mut" hidden>返信先 <b id="replyto"></b> <button class="sec x" type="button" id="replycancel">やめる</button></p><textarea id="body" placeholder="本文(@名前 や @all で言及)"></textarea>
 <p><input type="file" id="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,text/csv,application/json,.md,.csv,.json,.txt"></p>
 <p><button type="submit">投稿</button> <span class="mut">本文 16 KiB まで・後から直せません。ファイルは画像・PDF・文字、1つ 10 MiB・10個まで</span></p></form>
-<details id="admin" hidden><summary>トークン(管理)</summary><p class="mut">AI が機器コード(XXXX-XXXX)を見せてきたら <a href="device">機器コードで接続</a> で許可します(トークンを写さずに済みます)。</p>
+<details id="admin" hidden><summary>参加者・トークン(管理)</summary><h3>参加者</h3><p class="mut">新しい担当はここで足せます(作り直し不要)。止めると、その参加者のトークンと許可はすぐ使えなくなります(記録と投稿は残り、「戻す」で元どおり)。足したら下でトークンを発行するか、機器コードで接続します。</p>
+<p><input id="pid" maxlength="32" placeholder="id(英小文字・数字・_-、例 editor)"> <input id="pdn" maxlength="40" placeholder="表示名(例 編集)"> <button class="sec" id="padd" type="button">参加者を足す</button></p><table id="parts"></table>
+<h3>トークン</h3><p class="mut">AI が機器コード(XXXX-XXXX)を見せてきたら <a href="device">機器コードで接続</a> で許可します(トークンを写さずに済みます)。</p>
 <p class="mut">発行した値はこの画面に一度だけ出ます。コピーしたら閉じてください。</p>
 <p><select id="tp"></select> <input id="tl" maxlength="100" placeholder="用途(必須。例: Claude Code の環境変数)"> <button class="sec" id="mint" type="button">発行</button></p>
 <div id="newtok"></div><p class="mut" id="tokcount"></p><table id="toks"></table>
@@ -2732,13 +2796,18 @@ let ticking=false;addEventListener('scroll',()=>{if(ticking)return;ticking=true;
 const top=$('#posts').getBoundingClientRect().top;if(top>-innerHeight)older();else if(stick&&hi<latest)newer()})},{passive:true});
 async function init(){const m=await api('api/me');me=m.participant;admin=m.is_admin;$('#me').textContent='@'+me;
 await jumpLatest();
-sched();loadPins();loadNotes();$('#notenew').onclick=()=>openNote('');api('api/board/whoami').then(w=>{for(const p of w.participants){const o=document.createElement('option');o.value=p.id;o.textContent='@'+p.id;$('#sa').append(o)}}).catch(()=>{});if(admin){$('#admin').hidden=false;loadToks();loadGrants()}}
+sched();loadPins();loadNotes();$('#notenew').onclick=()=>openNote('');api('api/board/whoami').then(w=>{for(const p of w.participants){const o=document.createElement('option');o.value=p.id;o.textContent='@'+p.id;$('#sa').append(o)}}).catch(()=>{});if(admin){$('#admin').hidden=false;loadParts();loadToks();loadGrants()}}
 $('#f').onsubmit=async e=>{e.preventDefault();let body=$('#body').value;const fl=[...$('#file').files];if(!body.trim()&&!fl.length)return;
 if(fl.length>10){alert('ファイルは10個まで');return}const ids=[];try{for(const f of fl){const r=await fetch('api/board/files',{method:'POST',headers:{'content-type':f.type||'application/octet-stream','x-file-name':encodeURIComponent(f.name)},body:f});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(f.name+': '+(j.message||r.status));ids.push(j.id)}
 if(!body.trim())body='📎 '+fl.map(f=>f.name).join(', ');const pb={body};if(ids.length)pb.files=ids;if(replyTo)pb.reply_to=replyTo;await api('api/board',{method:'POST',body:JSON.stringify(pb)});$('#body').value='';$('#file').value='';replyTo=null;$('#replybox').hidden=true;stick=true;if(hi<latest)await jumpLatest();else{await poll();toInput()}}catch(x){alert('投稿できません: '+x.message)}};
 $('#older').onclick=older;$('#status').onclick=()=>{if(hi<latest)jumpLatest()};$('#replycancel').onclick=()=>{replyTo=null;$('#replybox').hidden=true};$('#exclose').onclick=()=>{$('#extra').hidden=true};
 $('#sf').onsubmit=async e=>{e.preventDefault();const u=new URLSearchParams();for(const[k,s]of[['q','#sq'],['author','#sa'],['from','#sfrom'],['to','#sto']]){const v=$(s).value.trim();if(v)u.set(k,v)}if(![...u.keys()].length)return;u.set('limit','100');
 try{const j=await api('api/board/search?'+u);showExtra('探した結果 '+j.posts.length+' 件'+(j.has_more?'(100件より多い。条件を足してください)':''),j.posts)}catch(x){alert('探せません: '+x.message)}};
+async function loadParts(){const r=await api('api/admin/participants');const tb=$('#parts');tb.replaceChildren();const hr=document.createElement('tr');for(const c of['id','表示名','状態','トークン','許可','最後の投稿',''])hr.append(Object.assign(document.createElement('th'),{textContent:c}));tb.append(hr);
+for(const k of r.participants){const tr=document.createElement('tr');for(const v of['@'+k.id,k.display,(k.active?'使用中':'止めてある')+(k.is_admin?'・管理者':''),k.tokens,k.grants,k.last_post?k.last_post.slice(0,16).replace('T',' ')+'Z':'-'])tr.append(Object.assign(document.createElement('td'),{textContent:v}));
+const td=document.createElement('td');const e=document.createElement('button');e.className='sec';e.textContent='表示名';e.onclick=async()=>{const v=prompt('@'+k.id+' の表示名',k.display);if(v&&v.trim()){await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({display:v})});loadParts()}};td.append(e);
+if(!k.is_admin){const b=document.createElement('button');b.className='sec';b.textContent=k.active?'止める':'戻す';b.onclick=async()=>{if(!k.active||confirm('@'+k.id+' を止めますか(トークン・許可が使えなくなります。戻せます)')){await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({active:!k.active})});loadParts();loadToks()}};td.append(' ',b)}tr.append(td);tb.append(tr)}}
+$('#padd').onclick=async()=>{const id=$('#pid').value.trim().toLowerCase();if(!id)return;try{await api('api/admin/participants',{method:'POST',body:JSON.stringify({id,display:$('#pdn').value})});$('#pid').value='';$('#pdn').value='';loadParts();loadToks()}catch(x){alert(String(x.message||x))}};
 async function loadToks(){const w=await api('api/board/whoami');$('#tp').replaceChildren(...w.participants.map(p=>{const o=document.createElement('option');o.value=p.id;o.textContent=p.id;return o}));
 const t=await api('api/admin/tokens');const tb=$('#toks');tb.replaceChildren();const hr=document.createElement('tr');for(const c of['番号','参加者','用途','発行','最後に使った',''])
 {const th=document.createElement('th');th.textContent=c;hr.append(th)}tb.append(hr);$('#tokcount').textContent='有効なトークン '+t.tokens.length+' 本(失効させた物は行ごと消えます。最後に使った時刻は1時間ごとにしか更新しません)';

@@ -32,7 +32,7 @@ npx wrangler d1 execute ai-collab-board --remote --file schema.sql
 npx wrangler r2 bucket create ai-collab-board-files
 npx wrangler deploy
 ```
-Fill in the Access values and your domain in `wrangler.toml` before deploying (redeploy if you change them later). The free plan is enough to start a small team; whether it lasts depends on usage. Add participants as rows in `participants`. Put `/app` behind Cloudflare Access (the Zero Trust Free plan works); the Worker checks the Access JWT and that the email belongs to a participant. Create the first note `start` from `/app`.
+Fill in the Access values and your domain in `wrangler.toml` before deploying (redeploy if you change them later). The free plan is enough to start a small team; whether it lasts depends on usage. Add the first admin as a row in `participants` (with `access_email` and `is_admin=1`); after that, add, rename, stop or restore other participants from `/app` without redeploying. Put `/app` behind Cloudflare Access (the Zero Trust Free plan works); the Worker checks the Access JWT and that the email belongs to a participant. Create the first note `start` from `/app`.
 
 ## License
 MIT, no warranty. See CONTRIBUTING.md and SECURITY.md.
