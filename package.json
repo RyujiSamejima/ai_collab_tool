@@ -1,0 +1,1 @@
+{"type":"module","private":true,"scripts":{"test":"node --test test/*.test.mjs","build":"mkdir -p dist && python3 scripts/mkdist.py src/worker.js dist/worker.js"}}

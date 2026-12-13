@@ -1,0 +1,1010 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { fakeD1 } from "./fake-d1.mjs";
+import { handle, runScheduled, extractMentions, checkBody, newToken, _resetAccessCache } from "../src/worker.js";
+
+const schema = fileURLToPath(new URL("../schema.sql", import.meta.url));
+const ORIGIN = "https://board.example.test";
+const TEAM = "team.cloudflareaccess.example";
+const AUD = "aud-tag-1";
+
+async function sha(t) {
+  const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+async function setup() {
+  const DB = fakeD1(schema);
+  const t = "2026-12-11T00:00:00.000Z";
+  for (const [id, email, admin] of [["alice", null, 0], ["dave", null, 0], ["bob", null, 0], ["carol", "owner@example.test", 1]]) {
+    DB.raw.prepare("INSERT INTO participants(id, display, access_email, is_admin, created_at) VALUES (?,?,?,?,?)").run(id, id, email, admin, t);
+  }
+  const tokens = {};
+  for (const id of ["alice", "dave", "bob", "carol"]) {
+    tokens[id] = newToken();
+    DB.raw.prepare("INSERT INTO tokens(hash, participant, label, created_at) VALUES (?,?,?,?)").run(await sha(tokens[id]), id, "test", t);
+  }
+  const store = new Map();
+  const FILES = {
+    store,
+    async put(k, v) { store.set(k, new Uint8Array(v)); },
+    async get(k) { const b = store.get(k); return b ? { body: new Blob([b]).stream(), async arrayBuffer() { return b.buffer; } } : null; },
+    async delete(k) { store.delete(k); },
+  };
+  return { env: { DB, FILES, ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: AUD }, tokens };
+}
+
+function req(path, { token, method = "GET", body, headers = {} } = {}) {
+  const h = { "cf-connecting-ip": "192.0.2.1", ...headers };
+  if (token) h.authorization = `Bearer ${token}`;
+  if (body !== undefined) h["content-type"] = "application/json";
+  return new Request(ORIGIN + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+}
+
+const call = async (env, path, o) => {
+  const r = await handle(req(path, o), env);
+  const text = await r.text();
+  let j = null;
+  try { j = JSON.parse(text); } catch {}
+  return { status: r.status, j, text, headers: r.headers };
+};
+
+test("mentions: known ids and all only, case-insensitive, not inside emails", () => {
+  const known = new Set(["alice", "dave", "bob", "carol"]);
+  assert.deepEqual(extractMentions("hi @Alice and @all, mail a@dave.example @nobody @dave.", known), ["alice", "all", "dave"]);
+  assert.deepEqual(extractMentions("@bob\n@carol", known), ["bob", "carol"]);
+});
+
+test("body checks", () => {
+  assert.equal(checkBody("ok"), null);
+  assert.match(checkBody("  "), /empty/);
+  assert.match(checkBody("a\u0001"), /control/);
+  assert.match(checkBody("あ".repeat(6000)), /exceeds/);
+  assert.equal(checkBody("改行\nタブ\t"), null);
+});
+
+test("nothing is readable without a valid token", async () => {
+  const { env } = await setup();
+  for (const p of ["/board", "/board/meta", "/board/export", "/app/", "/app/api/board"]) {
+    const r = await call(env, p);
+    assert.equal(r.status, 401, p);
+  }
+  const bad = await call(env, "/board", { token: newToken() });
+  assert.equal(bad.status, 401);
+  const n = env.DB.raw.prepare("SELECT count(*) AS n FROM auth_failures").get().n;
+  assert.equal(n, 6);
+  // トークンの値は記録に残らない
+  const rows = JSON.stringify(env.DB.raw.prepare("SELECT * FROM auth_failures").all());
+  assert.ok(!rows.includes("qdb_"));
+});
+
+test("post, author from token, mentions stored, append-only", async () => {
+  const { env, tokens } = await setup();
+  const r = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@dave 見て @all", author: "carol" } });
+  assert.equal(r.status, 201);
+  assert.equal(r.j.author, "alice"); // body の author は無視
+  assert.deepEqual(r.j.mentions, ["all", "dave"]);
+  const list = await call(env, "/board?since=0", { token: tokens.dave });
+  assert.equal(list.j.posts.length, 1);
+  assert.equal(list.j.posts[0].author, "alice");
+  assert.throws(() => env.DB.raw.exec("UPDATE posts SET body='x'"), /append-only/);
+  assert.throws(() => env.DB.raw.exec("DELETE FROM posts"), /append-only/);
+  assert.throws(() => env.DB.raw.exec("DELETE FROM mentions"), /append-only/);
+});
+
+test("ids are monotonic and never reused", async () => {
+  const { env, tokens } = await setup();
+  const ids = [];
+  for (let i = 0; i < 3; i++) ids.push((await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "n" + i } })).j.id);
+  assert.deepEqual(ids, [1, 2, 3]);
+});
+
+test("meta: counts, direct vs all, own posts excluded", async () => {
+  const { env, tokens } = await setup();
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "記録だけ" } });
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@bob お願い" } });
+  await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@all 共有 @bob" } });
+  await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "@all 告知" } });
+  const m = await call(env, "/board/meta?since=0", { token: tokens.bob });
+  assert.equal(m.j.latest_id, 4);
+  assert.equal(m.j.new_count, 4);
+  assert.deepEqual(m.j.mentions.map((x) => [x.id, x.author, x.kind]), [[2, "alice", "direct"], [4, "dave", "all"]]);
+  const m2 = await call(env, "/board/meta?since=4", { token: tokens.bob });
+  assert.deepEqual(m2.j, { latest_id: 4, new_count: 0, mentions: [], mentions_truncated: false });
+  const m3 = await call(env, "/board/meta?since=2", { token: tokens.carol });
+  assert.deepEqual(m3.j.mentions.map((x) => x.id), [3, 4]);
+  // meta は本文を含まない
+  assert.ok(!m.text.includes("お願い"));
+});
+
+test("list: since/limit paging and tail without since", async () => {
+  const { env, tokens } = await setup();
+  for (let i = 1; i <= 7; i++) await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "p" + i } });
+  const a = await call(env, "/board?since=2&limit=3", { token: tokens.alice });
+  assert.deepEqual(a.j.posts.map((p) => p.id), [3, 4, 5]);
+  assert.equal(a.j.has_more, true);
+  const b = await call(env, "/board?since=5&limit=3", { token: tokens.alice });
+  assert.deepEqual(b.j.posts.map((p) => p.id), [6, 7]);
+  assert.equal(b.j.has_more, false);
+  const t = await call(env, "/board?limit=2", { token: tokens.alice });
+  assert.deepEqual(t.j.posts.map((p) => p.id), [6, 7]);
+  for (const q of ["limit=0", "limit=501", "since=-1", "since=abc"]) {
+    assert.equal((await call(env, "/board?" + q, { token: tokens.alice })).status, 400, q);
+  }
+});
+
+test("bad bodies are refused", async () => {
+  const { env, tokens } = await setup();
+  const big = await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "x".repeat(16 * 1024 + 1) } });
+  assert.equal(big.status, 400);
+  const notjson = await handle(new Request(ORIGIN + "/board", { method: "POST", headers: { authorization: `Bearer ${tokens.dave}`, "content-type": "text/plain" }, body: "hi" }), env);
+  assert.equal(notjson.status, 400);
+  const nobody = await call(env, "/board", { token: tokens.dave, method: "POST", body: { text: "hi" } });
+  assert.equal(nobody.status, 400);
+});
+
+test("post rate limit per participant", async () => {
+  const { env, tokens } = await setup();
+  for (let i = 0; i < 10; i++) assert.equal((await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "x" + i } })).status, 201);
+  assert.equal((await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "too many" } })).status, 429);
+  assert.equal((await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "others ok" } })).status, 201);
+});
+
+test("revoked token and inactive participant are refused", async () => {
+  const { env, tokens } = await setup();
+  env.DB.raw.exec("UPDATE tokens SET revoked_at='2026-12-11T00:00:00Z' WHERE participant='alice'");
+  assert.equal((await call(env, "/board", { token: tokens.alice })).status, 401);
+  env.DB.raw.exec("UPDATE participants SET active=0 WHERE id='dave'");
+  assert.equal((await call(env, "/board", { token: tokens.dave })).status, 401);
+  assert.equal((await call(env, "/board", { token: tokens.bob })).status, 200);
+});
+
+test("repeated auth failures from one IP get 429", async () => {
+  const { env } = await setup();
+  let last;
+  for (let i = 0; i < 22; i++) last = await call(env, "/board", { token: newToken() });
+  assert.equal(last.status, 429);
+});
+
+test("export is NDJSON of all posts", async () => {
+  const { env, tokens } = await setup();
+  for (let i = 1; i <= 3; i++) await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "e" + i } });
+  const r = await call(env, "/board/export", { token: tokens.carol });
+  const lines = r.text.trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((p) => p.body), ["e1", "e2", "e3"]);
+});
+
+// ------------- Access (/app)
+
+let kidSeq = 0;
+async function accessFixture() {
+  const kid = "k" + ++kidSeq;
+  _resetAccessCache();
+  const kp = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
+  const pub = { ...(await crypto.subtle.exportKey("jwk", kp.publicKey)), kid, alg: "RS256" };
+  const fetchImpl = async (u) => {
+    assert.equal(u, `https://${TEAM}/cdn-cgi/access/certs`);
+    return new Response(JSON.stringify({ keys: [pub] }), { headers: { "content-type": "application/json" } });
+  };
+  const b64 = (o) => Buffer.from(typeof o === "string" ? o : JSON.stringify(o)).toString("base64url");
+  const sign = async (claims, key = kp.privateKey) => {
+    const h = b64({ alg: "RS256", kid, typ: "JWT" });
+    const p = b64(claims);
+    const s = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, new TextEncoder().encode(h + "." + p));
+    return `${h}.${p}.${Buffer.from(s).toString("base64url")}`;
+  };
+  const now = Math.floor(Date.now() / 1000);
+  const good = { aud: [AUD], iss: `https://${TEAM}`, exp: now + 600, iat: now, email: "Owner@example.test" };
+  return { sign, good, fetchImpl };
+}
+
+async function app(env, fx, path, jwt, o = {}) {
+  const headers = { "cf-connecting-ip": "192.0.2.9", "cf-access-jwt-assertion": jwt, ...(o.headers || {}) };
+  if (o.body !== undefined) headers["content-type"] = "application/json";
+  const r = await handle(new Request(ORIGIN + path, { method: o.method || "GET", headers, body: o.body === undefined ? undefined : JSON.stringify(o.body) }), env, { fetchImpl: fx.fetchImpl });
+  const text = await r.text();
+  let j = null;
+  try { j = JSON.parse(text); } catch {}
+  return { status: r.status, j, text, headers: r.headers };
+}
+
+test("app: Access JWT is verified (signature, aud, iss, exp, known email)", async () => {
+  const { env } = await setup();
+  const fx = await accessFixture();
+  assert.equal((await app(env, fx, "/app/api/me", await fx.sign(fx.good))).j.participant, "carol");
+  for (const bad of [
+    { ...fx.good, aud: ["other"] },
+    { ...fx.good, iss: "https://evil.example" },
+    { ...fx.good, exp: 1 },
+    { ...fx.good, email: "stranger@example.test" },
+  ]) {
+    assert.equal((await app(env, fx, "/app/api/me", await fx.sign(bad))).status, 401, JSON.stringify(bad));
+  }
+  const other = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign"]);
+  assert.equal((await app(env, fx, "/app/api/me", await fx.sign(fx.good, other.privateKey))).status, 401);
+  // Bearer token は /app では使えない
+  assert.equal((await app(env, fx, "/app/api/me", "")).status, 401);
+});
+
+test("app: page, post as carol, cross-origin POST refused", async () => {
+  const { env, tokens } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const page = await app(env, fx, "/app/", jwt);
+  assert.equal(page.status, 200);
+  assert.match(page.text, /運用ルール/);
+  assert.match(page.text, /@all を乱用しない/);
+  assert.match(page.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  const ok = await app(env, fx, "/app/api/board", jwt, { method: "POST", body: { body: "@alice どう？" }, headers: { origin: ORIGIN } });
+  assert.equal(ok.status, 201);
+  assert.equal(ok.j.author, "carol");
+  const xs = await app(env, fx, "/app/api/board", jwt, { method: "POST", body: { body: "x" }, headers: { origin: "https://evil.example" } });
+  assert.equal(xs.status, 403);
+  const m = await call(env, "/board/meta?since=0", { token: tokens.alice });
+  assert.deepEqual(m.j.mentions.map((x) => x.author), ["carol"]);
+});
+
+test("app admin: mint returns value once, stores only hash; revoke works; non-admin refused", async () => {
+  const { env } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const h = { origin: ORIGIN };
+  const r = await app(env, fx, "/app/api/admin/tokens", jwt, { method: "POST", body: { participant: "alice", label: "Alice 本番" }, headers: h });
+  assert.equal(r.status, 201);
+  assert.match(r.j.token, /^qdb_[A-Za-z0-9_-]{43}$/);
+  const dump = JSON.stringify(env.DB.raw.prepare("SELECT * FROM tokens").all());
+  assert.ok(!dump.includes(r.j.token));
+  assert.equal((await call(env, "/board", { token: r.j.token })).status, 200);
+  const list = await app(env, fx, "/app/api/admin/tokens", jwt);
+  assert.ok(!list.text.includes("qdb_"));
+  // 用途は必須、あとから直せる
+  assert.equal((await app(env, fx, "/app/api/admin/tokens", jwt, { method: "POST", body: { participant: "alice", label: "  " }, headers: h })).status, 400);
+  assert.equal((await app(env, fx, `/app/api/admin/tokens/${r.j.id}/label`, jwt, { method: "POST", body: { label: "Alice VM" }, headers: h })).status, 200);
+  assert.equal(env.DB.raw.prepare("SELECT label FROM tokens WHERE id=?").get(r.j.id).label, "Alice VM");
+  assert.equal((await app(env, fx, `/app/api/admin/tokens/${r.j.id}/revoke`, jwt, { method: "POST", body: {}, headers: h })).status, 200);
+  assert.equal((await call(env, "/board", { token: r.j.token })).status, 401);
+  assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM tokens WHERE id=?").get(r.j.id).n, 0);
+  // 管理者でない人
+  env.DB.raw.exec("UPDATE participants SET is_admin=0 WHERE id='carol'");
+  assert.equal((await app(env, fx, "/app/api/admin/tokens", jwt)).status, 403);
+});
+
+// ------------- scheduled notify
+
+test("notify: starts at the current position, sends digest of mentions to me or all, not my own", async () => {
+  const { env, tokens } = await setup();
+  env.DB.raw.exec("UPDATE participants SET notify_email='owner@example.test' WHERE id='carol'");
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@carol 古い" } });
+  const sent = [];
+  env.EMAIL = { send: async (m) => { sent.push(m); return { messageId: "x" }; } };
+  env.NOTIFY_FROM = "board@example.test";
+  await runScheduled(env); // 位置を決めるだけ
+  assert.equal(sent.length, 0);
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@carol 新しい" } });
+  await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "@all 告知" } });
+  await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "記録だけ" } });
+  await call(env, "/board", { token: tokens.carol, method: "POST", body: { body: "@all 自分の" } });
+  await runScheduled(env);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /#2 .*@alice/);
+  assert.match(sent[0].text, /#3 .*@dave/);
+  assert.ok(!sent[0].text.includes("古い") && !sent[0].text.includes("自分の") && !sent[0].text.includes("記録だけ"));
+  await runScheduled(env);
+  assert.equal(sent.length, 1);
+});
+
+test("client_key makes re-sends idempotent; source is kept", async () => {
+  const { env, tokens } = await setup();
+  const a = await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "slack から @carol", source: "slack", client_key: "C1:1765430000.000100" } });
+  assert.equal(a.status, 201);
+  const b = await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "slack から @carol", source: "slack", client_key: "C1:1765430000.000100" } });
+  assert.equal(b.status, 200);
+  assert.equal(b.j.duplicate, true);
+  assert.equal(b.j.id, a.j.id);
+  // 別の人は同じ鍵でも別扱い
+  assert.equal((await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "x", client_key: "C1:1765430000.000100" } })).status, 201);
+  const list = await call(env, "/board?since=0", { token: tokens.carol });
+  assert.equal(list.j.posts.length, 2);
+  assert.equal(list.j.posts[0].source, "slack");
+  assert.equal(list.j.posts[1].source, undefined);
+  assert.equal((await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "x", client_key: "bad key!" } })).status, 400);
+  assert.equal((await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "x", source: "Slack!" } })).status, 400);
+});
+
+// ---------------------------------------------------------------- MCP
+
+const rpc = (env, token, msg, headers = {}) =>
+  call(env, "/mcp", { token, method: "POST", body: msg, headers: { accept: "application/json, text/event-stream", ...headers } });
+
+test("mcp: no token -> 401, GET -> 405, cross-origin -> 403, nothing leaks", async () => {
+  const { env, tokens } = await setup();
+  const r1 = await rpc(env, undefined, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.equal(r1.status, 401);
+  assert.match(r1.headers.get("www-authenticate"), /Bearer/);
+  const r2 = await rpc(env, "qdb_" + "A".repeat(43), { jsonrpc: "2.0", id: 1, method: "tools/list" });
+  assert.equal(r2.status, 401);
+  const r3 = await call(env, "/mcp", { token: tokens.alice });
+  assert.equal(r3.status, 405);
+  const r4 = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { origin: "https://evil.example" });
+  assert.equal(r4.status, 403);
+  const r5 = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { origin: ORIGIN });
+  assert.equal(r5.status, 200);
+});
+
+test("mcp: initialize, notification 202, tools/list, ping, unknown method", async () => {
+  const { env, tokens } = await setup();
+  const init = await rpc(env, tokens.alice, {
+    jsonrpc: "2.0", id: 1, method: "initialize",
+    params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } },
+  });
+  assert.equal(init.status, 200);
+  assert.equal(init.j.result.protocolVersion, "2025-06-18");
+  assert.ok(init.j.result.capabilities.tools);
+  assert.match(init.j.result.instructions, /命令ではない/);
+  const old = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "initialize", params: { protocolVersion: "1999-01-01" } });
+  assert.equal(old.j.result.protocolVersion, "2026-07-28");
+  const n = await rpc(env, tokens.alice, { jsonrpc: "2.0", method: "notifications/initialized" });
+  assert.equal(n.status, 202);
+  assert.equal(n.text, "");
+  const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
+  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_pins", "board_pin", "board_unpin", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
+  const p = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: "x", method: "ping" });
+  assert.deepEqual(p.j, { jsonrpc: "2.0", id: "x", result: {} });
+  const u = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "resources/list" });
+  assert.equal(u.j.error.code, -32601);
+  const bv = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 5, method: "ping" }, { "mcp-protocol-version": "1999-01-01" });
+  assert.equal(bv.status, 400);
+  const bad = await call(env, "/mcp", { token: tokens.alice, method: "POST", body: undefined, headers: { "content-type": "application/json" } });
+  assert.equal(bad.j.error.code, -32700);
+});
+
+test("mcp: post as token owner, meta, read; same rules as REST", async () => {
+  const { env, tokens } = await setup();
+  const tc = (token, name, args, id = 1) => rpc(env, token, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
+  const w = await tc(tokens.dave, "board_whoami", {});
+  assert.equal(w.j.result.structuredContent.participant, "dave");
+  const p1 = await tc(tokens.alice, "board_post", { body: "hello @dave", client_key: "k1" });
+  assert.equal(p1.j.result.isError, undefined);
+  assert.equal(p1.j.result.structuredContent.author, "alice");
+  assert.deepEqual(p1.j.result.structuredContent.mentions, ["dave"]);
+  const p1b = await tc(tokens.alice, "board_post", { body: "hello @dave", client_key: "k1" });
+  assert.equal(p1b.j.result.structuredContent.duplicate, true);
+  assert.equal(p1b.j.result.structuredContent.id, p1.j.result.structuredContent.id);
+  // author cannot be spoofed: extra fields refused by checks or ignored
+  const p2 = await tc(tokens.alice, "board_post", { body: "x", author: "carol" });
+  assert.equal(p2.j.result.structuredContent.author, "alice");
+  const m = await tc(tokens.dave, "board_meta", { since: 0 });
+  assert.equal(m.j.result.structuredContent.mentions[0].kind, "direct");
+  const r = await tc(tokens.bob, "board_read", { since: 0, limit: 10 });
+  const posts = r.j.result.structuredContent.posts;
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].source, "mcp");
+  assert.equal(posts[0].body, "hello @dave");
+  // bad arguments are tool errors, not crashes
+  assert.equal((await tc(tokens.dave, "board_meta", {})).j.result.isError, true);
+  assert.equal((await tc(tokens.dave, "board_read", { limit: 1000 })).j.result.isError, true);
+  assert.equal((await tc(tokens.dave, "board_post", { body: "  " })).j.result.isError, true);
+  assert.equal((await tc(tokens.dave, "board_post", { body: "ok", source: "BAD SRC" })).j.result.isError, true);
+  assert.equal((await tc(tokens.dave, "nope", {})).j.error.code, -32602);
+  // append-only: nothing in MCP edits or deletes
+  const n = env.DB.raw.prepare("SELECT count(*) AS n FROM posts").get().n;
+  assert.equal(n, 2);
+});
+
+test("mcp: post rate limit applies; batch works", async () => {
+  const { env, tokens } = await setup();
+  let last;
+  for (let i = 0; i < 11; i++) {
+    last = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "board_post", arguments: { body: `n${i}` } } });
+  }
+  assert.equal(last.j.result.isError, true);
+  assert.match(last.j.result.content[0].text, /too_many_posts/);
+  const b = await rpc(env, tokens.alice, [
+    { jsonrpc: "2.0", id: 1, method: "ping" },
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 2, method: "tools/list" },
+  ]);
+  assert.equal(b.j.length, 2);
+});
+
+// ---------------------------------------------------------------- OAuth
+
+const pkce = async () => {
+  const verifier = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+  const challenge = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))).toString("base64url");
+  return { verifier, challenge };
+};
+const form = (o) => new URLSearchParams(o).toString();
+async function raw(env, path, { method = "GET", headers = {}, body, fx } = {}) {
+  const r = await handle(new Request(ORIGIN + path, { method, headers: { "cf-connecting-ip": "192.0.2.7", ...headers }, body, redirect: "manual" }), env, fx ? { fetchImpl: fx.fetchImpl } : {});
+  const text = await r.text();
+  let j = null;
+  try { j = JSON.parse(text); } catch {}
+  return { status: r.status, j, text, headers: r.headers };
+}
+const token = (env, o) => raw(env, "/oauth/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form(o) });
+
+// 同意まで進めてコードを得る
+async function consent(env, fx, jwt, q, participant = "bob", decision = "allow") {
+  const page = await raw(env, "/app/oauth/authorize?" + form(q), { headers: { "cf-access-jwt-assertion": jwt }, fx });
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /許可/);
+  const r = await raw(env, "/app/oauth/authorize", {
+    method: "POST", fx,
+    headers: { "cf-access-jwt-assertion": jwt, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" },
+    body: form({ ...q, participant, decision }),
+  });
+  assert.equal(r.status, 302, r.text);
+  return new URL(r.headers.get("location"));
+}
+
+test("oauth: discovery metadata and 401 pointer on /mcp", async () => {
+  const { env } = await setup();
+  const prm = await raw(env, "/.well-known/oauth-protected-resource/mcp");
+  assert.equal(prm.j.resource, ORIGIN + "/mcp");
+  assert.deepEqual(prm.j.authorization_servers, [ORIGIN]);
+  assert.equal((await raw(env, "/.well-known/oauth-protected-resource")).j.resource, ORIGIN + "/mcp");
+  const as = await raw(env, "/.well-known/oauth-authorization-server");
+  assert.equal(as.j.issuer, ORIGIN);
+  assert.deepEqual(as.j.code_challenge_methods_supported, ["S256"]);
+  assert.equal(as.j.client_id_metadata_document_supported, true);
+  // Codex(rmcp)は これがあると iss を必須にして止まる
+  assert.equal(as.j.authorization_response_iss_parameter_supported, undefined);
+  assert.ok(as.j.token_endpoint_auth_methods_supported.includes("none"));
+  assert.equal(as.headers.get("access-control-allow-origin"), "*");
+  const m = await rpc(env, undefined, { jsonrpc: "2.0", id: 1, method: "initialize" });
+  assert.equal(m.status, 401);
+  assert.match(m.headers.get("www-authenticate"), /resource_metadata="https:\/\/board\.example\.test\/\.well-known\/oauth-protected-resource\/mcp"/);
+  // トークンなしは失敗に数えない
+  assert.equal(env.DB.raw.prepare("SELECT count(*) AS n FROM auth_failures").get().n, 0);
+});
+
+test("oauth: DCR -> consent (admin, Access) -> code -> token -> /mcp as chosen participant; refresh rotates", async () => {
+  const { env, tokens } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const reg = await raw(env, "/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] }) });
+  assert.equal(reg.status, 201);
+  const cid = reg.j.client_id;
+  assert.equal(reg.j.token_endpoint_auth_method, "none");
+  const { verifier, challenge } = await pkce();
+  const q = { response_type: "code", client_id: cid, redirect_uri: "https://claude.ai/api/mcp/auth_callback", state: "st1", code_challenge: challenge, code_challenge_method: "S256", resource: ORIGIN + "/mcp", scope: "board offline_access" };
+  const back = await consent(env, fx, jwt, q, "bob");
+  assert.equal(back.origin + back.pathname, "https://claude.ai/api/mcp/auth_callback");
+  assert.equal(back.searchParams.get("state"), "st1");
+  assert.equal(back.searchParams.get("iss"), ORIGIN);
+  const code = back.searchParams.get("code");
+  // PKCE を間違えると断る
+  assert.equal((await token(env, { grant_type: "authorization_code", code, client_id: cid, redirect_uri: q.redirect_uri, code_verifier: "x".repeat(43) })).j.error, "invalid_grant");
+  const t = await token(env, { grant_type: "authorization_code", code, client_id: cid, redirect_uri: q.redirect_uri, code_verifier: verifier, resource: ORIGIN + "/mcp" });
+  assert.equal(t.status, 200, t.text);
+  assert.match(t.j.access_token, /^qdo_/);
+  assert.match(t.j.refresh_token, /^qdr_/);
+  assert.equal(t.j.expires_in, 3600);
+  // DB には値が残らない
+  const dump = JSON.stringify(env.DB.raw.prepare("SELECT * FROM oauth_tokens").all()) + JSON.stringify(env.DB.raw.prepare("SELECT * FROM oauth_codes").all());
+  assert.ok(!dump.includes(t.j.access_token) && !dump.includes(t.j.refresh_token) && !dump.includes(code));
+  // /mcp では選んだ参加者(bob)になる
+  const w = await rpc(env, t.j.access_token, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_whoami", arguments: {} } });
+  assert.equal(w.j.result.structuredContent.participant, "bob");
+  // REST(/board)では使えない
+  assert.equal((await call(env, "/board", { token: t.j.access_token })).status, 401);
+  // 同じコードの2回目は断り、許可ごと止める
+  const again = await token(env, { grant_type: "authorization_code", code, client_id: cid, redirect_uri: q.redirect_uri, code_verifier: verifier });
+  assert.equal(again.j.error, "invalid_grant");
+  assert.equal((await rpc(env, t.j.access_token, { jsonrpc: "2.0", id: 2, method: "ping" })).status, 401);
+  void tokens;
+});
+
+test("oauth: refresh rotation, reuse detection, admin revoke, expiry", async () => {
+  const { env } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const reg = await raw(env, "/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "Code", redirect_uris: ["http://localhost/callback"] }) });
+  const cid = reg.j.client_id;
+  const { verifier, challenge } = await pkce();
+  // 手元の戻り先は番号を問わない
+  const q = { response_type: "code", client_id: cid, redirect_uri: "http://localhost:3118/callback", state: "s", code_challenge: challenge, code_challenge_method: "S256" };
+  const page = await raw(env, "/app/oauth/authorize?" + form(q), { headers: { "cf-access-jwt-assertion": jwt }, fx });
+  assert.match(page.text, /localhost/);
+  const back = await consent(env, fx, jwt, q, "alice");
+  const t1 = await token(env, { grant_type: "authorization_code", code: back.searchParams.get("code"), client_id: cid, redirect_uri: q.redirect_uri, code_verifier: verifier });
+  assert.equal(t1.status, 200);
+  const t2 = await token(env, { grant_type: "refresh_token", refresh_token: t1.j.refresh_token, client_id: cid });
+  assert.equal(t2.status, 200);
+  assert.notEqual(t2.j.refresh_token, t1.j.refresh_token);
+  assert.equal((await rpc(env, t2.j.access_token, { jsonrpc: "2.0", id: 1, method: "ping" })).status, 200);
+  // 古い更新トークンの再使用 -> 許可ごと失効
+  assert.equal((await token(env, { grant_type: "refresh_token", refresh_token: t1.j.refresh_token, client_id: cid })).j.error, "invalid_grant");
+  assert.equal((await rpc(env, t2.j.access_token, { jsonrpc: "2.0", id: 1, method: "ping" })).status, 401);
+  assert.equal((await token(env, { grant_type: "refresh_token", refresh_token: t2.j.refresh_token, client_id: cid })).j.error, "invalid_grant");
+
+  // もう1つ許可 -> 管理画面で一覧と取り消し
+  const p2 = await pkce();
+  const back2 = await consent(env, fx, jwt, { ...q, code_challenge: p2.challenge }, "alice");
+  const t3 = await token(env, { grant_type: "authorization_code", code: back2.searchParams.get("code"), client_id: cid, redirect_uri: q.redirect_uri, code_verifier: p2.verifier });
+  const list = await app(env, fx, "/app/api/admin/grants", jwt);
+  // 使い回しで取り消した許可は行ごと消えている(12-12 ユーザー決定)
+  assert.equal(list.j.grants.length, 1);
+  const live = list.j.grants[0];
+  assert.equal(live.client_name, "Code");
+  const rv = await app(env, fx, `/app/api/admin/grants/${live.family}/revoke`, jwt, { method: "POST", body: {}, headers: { origin: ORIGIN } });
+  assert.equal(rv.status, 200);
+  assert.equal((await rpc(env, t3.j.access_token, { jsonrpc: "2.0", id: 1, method: "ping" })).status, 401);
+  assert.equal((await token(env, { grant_type: "refresh_token", refresh_token: t3.j.refresh_token, client_id: cid })).j.error, "invalid_grant");
+  assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM oauth_grants").get().n, 0);
+  assert.equal(env.DB.raw.prepare("SELECT count(*) n FROM oauth_tokens").get().n, 0);
+
+  // 期限切れのアクセストークン
+  const p3 = await pkce();
+  const back3 = await consent(env, fx, jwt, { ...q, code_challenge: p3.challenge }, "alice");
+  const t4 = await token(env, { grant_type: "authorization_code", code: back3.searchParams.get("code"), client_id: cid, redirect_uri: q.redirect_uri, code_verifier: p3.verifier });
+  env.DB.raw.exec("UPDATE oauth_tokens SET expires_at = '2000-01-01T00:00:00.000Z' WHERE kind = 'access'");
+  const ex = await rpc(env, t4.j.access_token, { jsonrpc: "2.0", id: 1, method: "ping" });
+  assert.equal(ex.status, 401);
+  assert.match(ex.headers.get("www-authenticate"), /invalid_token/);
+});
+
+test("oauth: CIMD client (fetched document), bad redirect, deny, non-admin, cross-site POST", async () => {
+  const { env } = await setup();
+  const fx0 = await accessFixture();
+  const CID = "https://client.example.test/oauth/client.json";
+  let fetched = 0;
+  const fx = {
+    ...fx0,
+    fetchImpl: async (u, o) => {
+      if (u === CID) {
+        fetched++;
+        return new Response(JSON.stringify({ client_id: CID, client_name: "ChatGPT", redirect_uris: ["https://erin.example.test/connector_platform_oauth_redirect"], token_endpoint_auth_method: "none" }));
+      }
+      return fx0.fetchImpl(u, o);
+    },
+  };
+  const jwt = await fx.sign(fx.good);
+  const { verifier, challenge } = await pkce();
+  const q = { response_type: "code", client_id: CID, redirect_uri: "https://erin.example.test/connector_platform_oauth_redirect", state: "z", code_challenge: challenge, code_challenge_method: "S256", resource: ORIGIN + "/mcp" };
+  const back = await consent(env, fx, jwt, q, "dave");
+  assert.ok(fetched >= 1);
+  const t = await token(env, { grant_type: "authorization_code", code: back.searchParams.get("code"), client_id: CID, redirect_uri: q.redirect_uri, code_verifier: verifier, resource: ORIGIN + "/mcp" });
+  assert.equal(t.status, 200);
+  const w = await rpc(env, t.j.access_token, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_whoami", arguments: {} } });
+  assert.equal(w.j.result.structuredContent.participant, "dave");
+
+  // 登録にない戻り先は画面で止める(戻さない)
+  const bad = await raw(env, "/app/oauth/authorize?" + form({ ...q, redirect_uri: "https://evil.example/cb" }), { headers: { "cf-access-jwt-assertion": jwt }, fx });
+  assert.equal(bad.status, 200);
+  assert.match(bad.text, /合いません/);
+  // PKCE なしは戻り先へ error
+  const nop = await raw(env, "/app/oauth/authorize?" + form({ ...q, code_challenge: "" }), { headers: { "cf-access-jwt-assertion": jwt }, fx });
+  assert.equal(nop.status, 302);
+  assert.equal(new URL(nop.headers.get("location")).searchParams.get("error"), "invalid_request");
+  // 断る
+  const deny = await consent(env, fx, jwt, q, "dave", "deny");
+  assert.equal(deny.searchParams.get("error"), "access_denied");
+  assert.equal(deny.searchParams.get("code"), null);
+  // 別サイトからの POST は断る
+  const xs = await raw(env, "/app/oauth/authorize", { method: "POST", fx, headers: { "cf-access-jwt-assertion": jwt, origin: "https://evil.example", "content-type": "application/x-www-form-urlencoded" }, body: form({ ...q, participant: "dave", decision: "allow" }) });
+  assert.equal(xs.status, 403);
+  // 管理者でない人は許可できない
+  env.DB.raw.exec("UPDATE participants SET is_admin = 0 WHERE id = 'carol'");
+  const na = await raw(env, "/app/oauth/authorize?" + form(q), { headers: { "cf-access-jwt-assertion": jwt }, fx });
+  assert.match(na.text, /管理者だけ/);
+  // Access なしでは同意画面に入れない
+  assert.equal((await raw(env, "/app/oauth/authorize?" + form(q))).status, 401);
+});
+
+test("oauth: register rejects bad redirect URIs; token endpoint errors", async () => {
+  const { env } = await setup();
+  const r1 = await raw(env, "/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["http://example.com/cb"] }) });
+  assert.equal(r1.j.error, "invalid_redirect_uri");
+  const r2 = await raw(env, "/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: ["https://a.example/cb#x"] }) });
+  assert.equal(r2.j.error, "invalid_redirect_uri");
+  assert.equal((await token(env, { grant_type: "password", client_id: "x" })).j.error, "unsupported_grant_type");
+  const j = await raw(env, "/oauth/token", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  assert.equal(j.j.error, "invalid_request");
+  assert.equal((await raw(env, "/oauth/token", { method: "OPTIONS" })).status, 204);
+});
+
+test("mcp tasks: board_wait completes on a mention to me or all, not on others; cancel; owner only", async () => {
+  const { env, tokens } = await setup();
+  const init = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } });
+  assert.deepEqual(init.j.result.capabilities.tasks, { list: {}, cancel: {}, requests: { tools: { call: {} } } });
+  assert.deepEqual(init.j.result.capabilities.extensions["io.modelcontextprotocol/tasks"], { list: {}, cancel: {}, requests: { tools: { call: {} } } });
+  const old = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+  assert.equal(old.j.result.capabilities.tasks, undefined);
+  assert.equal(old.j.result.capabilities.extensions, undefined);
+  const tl = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+  assert.equal(tl.j.result.tools.find((t) => t.name === "board_wait").execution.taskSupport, "optional");
+  // 作る
+  const c = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_wait", arguments: { since: 0 }, task: { ttl: 60000 } } });
+  const task = c.j.result.task;
+  assert.equal(task.status, "working");
+  assert.match(task.taskId, /^tk_/);
+  assert.equal(task.pollInterval, 5000);
+  assert.ok(c.j.result._meta["io.modelcontextprotocol/model-immediate-response"]);
+  const get = async (tok = tokens.bob) => (await rpc(env, tok, { jsonrpc: "2.0", id: 4, method: "tasks/get", params: { taskId: task.taskId } })).j;
+  assert.equal((await get()).result.status, "working");
+  // 他人の宛先・自分の投稿では完了しない
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@dave hi" } });
+  await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@all from me" } });
+  assert.equal((await get()).result.status, "working");
+  // 他の参加者からは見えない
+  assert.equal((await get(tokens.alice)).error.code, -32602);
+  // 自分宛てで完了
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@bob おきて" } });
+  const done = (await get()).result;
+  assert.equal(done.status, "completed");
+  const res = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 5, method: "tasks/result", params: { taskId: task.taskId } })).j.result;
+  assert.equal(res.structuredContent.posts.length, 1);
+  assert.equal(res.structuredContent.posts[0].from, "alice");
+  assert.ok(!JSON.stringify(res).includes("おきて"));
+  assert.equal(res._meta["io.modelcontextprotocol/related-task"].taskId, task.taskId);
+  // 完了済みは取り消せない
+  assert.equal((await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 6, method: "tasks/cancel", params: { taskId: task.taskId } })).j.error.code, -32602);
+  // @all でも完了、取り消し、上限切れ
+  const c2 = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "board_wait", arguments: { since: 3 }, task: {} } })).j.result.task;
+  const cx = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 8, method: "tasks/cancel", params: { taskId: c2.taskId } });
+  assert.equal(cx.j.result.status, "cancelled");
+  const c3 = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "board_wait", arguments: { since: 3 }, task: {} } })).j.result.task;
+  await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "@all みんな" } });
+  assert.equal((await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 10, method: "tasks/get", params: { taskId: c3.taskId } })).j.result.status, "completed");
+  const c4 = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "board_wait", arguments: { since: 99 }, task: {} } })).j.result.task;
+  env.DB.raw.exec("UPDATE mcp_tasks SET wait_until = '2000-01-01T00:00:00.000Z' WHERE status = 'working'");
+  const r4 = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 12, method: "tasks/result", params: { taskId: c4.taskId } })).j.result;
+  assert.equal(r4.structuredContent.timed_out, true);
+  // 一覧と、タスクにできない道具
+  assert.ok((await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 13, method: "tasks/list" })).j.result.tasks.length >= 4);
+  assert.equal((await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 14, method: "tools/call", params: { name: "board_meta", arguments: { since: 0 }, task: {} } })).j.error.code, -32601);
+  // タスク専用版: タスクなら作れる、普通の呼び出しは -32601
+  assert.equal((await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 16, method: "tools/call", params: { name: "board_wait_task", arguments: { since: 0 } } })).j.error.code, -32601);
+  const wt = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 17, method: "tools/call", params: { name: "board_wait_task", arguments: { since: 0 }, task: {} } })).j.result.task;
+  assert.equal(wt.status, "completed");
+  assert.equal(tl.j.result.tools.find((t) => t.name === "board_wait_task").execution.taskSupport, "required");
+  // タスクにせず呼ぶと待たずに今の状態
+  const now = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "board_wait", arguments: { since: 0 } } })).j.result;
+  assert.equal(now.structuredContent.waited, false);
+  assert.equal(now.structuredContent.posts.length, 2);
+});
+
+// ------------- ファイル・スレッド・検索・ピン
+
+const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+async function upload(env, token, bytes, type, name) {
+  const r = await handle(new Request(ORIGIN + "/board/files", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "192.0.2.1", authorization: `Bearer ${token}`, "content-type": type, "x-file-name": encodeURIComponent(name) },
+    body: bytes,
+  }), env);
+  return { status: r.status, j: await r.json() };
+}
+
+test("files: REST put/get, type checks, attach to post, delete keeps the name", async () => {
+  const { env, tokens } = await setup();
+  const up = await upload(env, tokens.alice, PNG, "image/png", "画面.png");
+  assert.equal(up.status, 201);
+  assert.match(up.j.id, /^f_/);
+  assert.equal(up.j.size, PNG.length);
+  assert.equal(up.j.name, "画面.png");
+  // 種類の印が合わない・許していない種類・空
+  assert.equal((await upload(env, tokens.alice, new TextEncoder().encode("not png"), "image/png", "x.png")).status, 400);
+  assert.equal((await upload(env, tokens.alice, PNG, "text/html", "x.html")).status, 415);
+  assert.equal((await upload(env, tokens.alice, new Uint8Array(), "text/plain", "e.txt")).status, 400);
+  // 取る
+  const g = await handle(req(`/board/files/${up.j.id}`, { token: tokens.dave }), env);
+  assert.equal(g.status, 200);
+  assert.equal(g.headers.get("content-type"), "image/png");
+  assert.equal(g.headers.get("x-content-type-options"), "nosniff");
+  assert.match(g.headers.get("content-disposition"), /^inline; filename\*=UTF-8''/);
+  assert.deepEqual(new Uint8Array(await g.arrayBuffer()), PNG);
+  // 他人のファイルは付けられない
+  const bad = await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "x", files: [up.j.id] } });
+  assert.equal(bad.status, 400);
+  const p = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "写真 @dave", files: [up.j.id] } });
+  assert.equal(p.status, 201);
+  assert.deepEqual(p.j.files, [{ id: up.j.id, name: "画面.png", type: "image/png", size: PNG.length }]);
+  // 2回は付けられない
+  assert.equal((await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "again", files: [up.j.id] } })).status, 400);
+  const l = await call(env, "/board?since=0", { token: tokens.dave });
+  assert.equal(l.j.posts[0].files[0].id, up.j.id);
+  // 消す: 他人は不可、本人は可。投稿には名前だけ残り、中身は 410
+  assert.equal((await call(env, `/board/files/${up.j.id}`, { token: tokens.dave, method: "DELETE" })).status, 403);
+  assert.equal((await call(env, `/board/files/${up.j.id}`, { token: tokens.alice, method: "DELETE" })).status, 200);
+  assert.equal(env.FILES.store.size, 0);
+  assert.equal((await call(env, `/board/files/${up.j.id}`, { token: tokens.dave })).status, 410);
+  const l2 = await call(env, "/board?since=0", { token: tokens.dave });
+  assert.deepEqual(l2.j.posts[0].files, [{ id: up.j.id, name: "画面.png", type: "image/png", size: PNG.length, deleted: true }]);
+  // 管理者は他人のファイルも消せる
+  const up2 = await upload(env, tokens.dave, new TextEncoder().encode("メモ"), "text/plain", "m.txt");
+  assert.equal((await call(env, `/board/files/${up2.j.id}`, { token: tokens.carol, method: "DELETE" })).status, 200);
+  // 付かないまま消したものは行ごと消える
+  assert.equal(env.DB.raw.prepare("SELECT count(*) AS n FROM files WHERE id = ?").get(up2.j.id).n, 0);
+});
+
+test("files: MCP put (base64) and get as image / text / resource", async () => {
+  const { env, tokens } = await setup();
+  const b64 = Buffer.from(PNG).toString("base64");
+  const put = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_put", arguments: { name: "a.png", type: "image/png", data_base64: b64 } } });
+  const id = put.j.result.structuredContent.id;
+  assert.match(id, /^f_/);
+  const get = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_file_get", arguments: { id } } });
+  const c = get.j.result.content;
+  assert.equal(c[1].type, "image");
+  assert.equal(c[1].mimeType, "image/png");
+  assert.equal(c[1].data, b64);
+  const t = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_file_put", arguments: { name: "n.md", type: "text/markdown", data_base64: Buffer.from("# 決定\nはい").toString("base64") } } });
+  const tg = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "board_file_get", arguments: { id: t.j.result.structuredContent.id } } });
+  assert.equal(tg.j.result.content[1].text, "# 決定\nはい");
+  const pdf = Buffer.from("%PDF-1.4\n...");
+  const pp = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "board_file_put", arguments: { name: "r.pdf", type: "application/pdf", data_base64: pdf.toString("base64") } } });
+  const pg = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "board_file_get", arguments: { id: pp.j.result.structuredContent.id } } });
+  assert.equal(pg.j.result.content[1].type, "resource");
+  assert.equal(pg.j.result.content[1].resource.blob, pdf.toString("base64"));
+  // 投稿に付ける
+  const post = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "board_post", arguments: { body: "添付", files: [id] } } });
+  assert.equal(post.j.result.structuredContent.files[0].id, id);
+  const bad = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "board_file_put", arguments: { name: "x", type: "image/png", data_base64: "!!" } } });
+  assert.equal(bad.j.result.isError, true);
+});
+
+test("files: upload URL from MCP (one-time, 5 min, no token), REST too", async () => {
+  const { env, tokens } = await setup();
+  const raw = (url, method, body) => handle(new Request(url, { method, headers: { "cf-connecting-ip": "192.0.2.9" }, body }), env);
+  const r = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_upload_url", arguments: { name: "big.png", type: "image/png" } } });
+  const u = r.j.result.structuredContent;
+  assert.match(u.url, /^https:\/\/[^/]+\/upload\/up_[A-Za-z0-9_-]{43}$/);
+  assert.match(u.id, /^f_/);
+  // DB に URL の値は残らない
+  const ticket = u.url.split("/upload/")[1];
+  assert.equal(JSON.stringify(env.DB.raw.prepare("SELECT * FROM file_uploads").all()).includes(ticket), false);
+  assert.equal((await raw(u.url, "GET")).status, 405);
+  const ok = await raw(u.url, "PUT", PNG);
+  assert.equal(ok.status, 201);
+  const oj = await ok.json();
+  assert.equal(oj.id, u.id);
+  assert.equal(oj.name, "big.png");
+  // 2回目は使えない
+  assert.equal((await raw(u.url, "PUT", PNG)).status, 404);
+  // 上げた人の名で投稿に付けられる
+  const post = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_post", arguments: { body: "大きい画像", files: [u.id] } } });
+  assert.equal(post.j.result.structuredContent.files[0].id, u.id);
+  // 期限切れ
+  const r2 = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_file_upload_url", arguments: { name: "a.txt", type: "text/plain" } } });
+  env.DB.raw.prepare("UPDATE file_uploads SET expires_at = ?").run(new Date(Date.now() - 1000).toISOString());
+  assert.equal((await raw(r2.j.result.structuredContent.url, "PUT", Buffer.from("hi"))).status, 410);
+  // 中身が種類と違えば断る(上げ口は使い切り)
+  const r3 = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "board_file_upload_url", arguments: { name: "x.png", type: "image/png" } } });
+  assert.equal((await raw(r3.j.result.structuredContent.url, "PUT", Buffer.from("not png"))).status, 400);
+  // 知らない値
+  assert.equal((await raw("https://board.example.com/upload/up_" + "A".repeat(43), "PUT", PNG)).status, 404);
+  // REST からも
+  const rr = await handle(new Request(ORIGIN + "/board/files/upload-url", { method: "POST", headers: { "cf-connecting-ip": "192.0.2.1", authorization: `Bearer ${tokens.dave}`, "content-type": "application/json" }, body: JSON.stringify({ name: "d.csv", type: "text/csv" }) }), env);
+  assert.equal(rr.status, 201);
+  const rj = await rr.json();
+  assert.equal((await raw(rj.url, "POST", Buffer.from("a,b\n1,2\n"))).status, 201);
+  assert.equal(env.DB.raw.prepare("SELECT uploader FROM files WHERE id = ?").get(rj.id).uploader, "dave");
+  // 未使用の上げ口は1人20まで
+  for (let i = 0; i < 20; i++) await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 10 + i, method: "tools/call", params: { name: "board_file_upload_url", arguments: { name: "y.txt", type: "text/plain" } } });
+  const over = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "board_file_upload_url", arguments: { name: "y.txt", type: "text/plain" } } });
+  assert.equal(over.j.result.isError, true);
+});
+
+test("files: unattached files are cleaned after 24h; per-day limit", async () => {
+  const { env, tokens } = await setup();
+  const a = await upload(env, tokens.alice, PNG, "image/png", "old.png");
+  env.DB.raw.prepare("UPDATE files SET created_at = ? WHERE id = ?").run(new Date(Date.now() - 25 * 3600_000).toISOString(), a.j.id);
+  await upload(env, tokens.alice, PNG, "image/png", "new.png");
+  assert.equal(env.DB.raw.prepare("SELECT count(*) AS n FROM files WHERE id = ?").get(a.j.id).n, 0);
+  assert.ok(!env.FILES.store.has(a.j.id));
+  const now = new Date().toISOString();
+  for (let i = 0; i < 100; i++) env.DB.raw.prepare("INSERT INTO files(id, uploader, name, type, size, sha256, created_at) VALUES (?,?,?,?,?,?,?)").run("f_fill" + String(i).padStart(12, "0"), "dave", "x", "text/plain", 1, "0", now);
+  assert.equal((await upload(env, tokens.dave, PNG, "image/png", "x.png")).status, 429);
+});
+
+test("threads: reply_to, whole thread from any post", async () => {
+  const { env, tokens } = await setup();
+  const r1 = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "案A" } });
+  await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "関係ない" } });
+  const r3 = await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "賛成", reply_to: r1.j.id } });
+  assert.equal(r3.j.reply_to, r1.j.id);
+  const r4 = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "了解", reply_to: r3.j.id } });
+  assert.equal((await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "x", reply_to: 999 } })).status, 400);
+  const t = await call(env, `/board/thread/${r4.j.id}`, { token: tokens.bob });
+  assert.equal(t.j.root_id, r1.j.id);
+  assert.deepEqual(t.j.posts.map((p) => p.body), ["案A", "賛成", "了解"]);
+  const m = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_thread", arguments: { id: r1.j.id } } });
+  assert.equal(m.j.result.structuredContent.posts.length, 3);
+  const mp = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_post", arguments: { body: "MCP から返信", reply_to: r1.j.id } } });
+  assert.equal(mp.j.result.structuredContent.reply_to, r1.j.id);
+  // 数字の文字列も受ける(古い道具の定義から "88" で来る場合)。数字でない文字列は受け取った値と型を返す
+  const ms = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_post", arguments: { body: "文字列の番号で返信", reply_to: String(r1.j.id) } } });
+  assert.equal(ms.j.result.structuredContent.reply_to, r1.j.id);
+  const rs = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "REST 文字列", reply_to: String(r1.j.id) } });
+  assert.equal(rs.j.reply_to, r1.j.id);
+  const bad = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "y", reply_to: "1x" } });
+  assert.equal(bad.status, 400);
+  assert.match(bad.j.message, /got "1x" \(string\)/);
+  const mt = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "board_thread", arguments: { id: String(r1.j.id) } } });
+  assert.ok(!mt.j.result.isError);
+  // 一覧にも reply_to が出る
+  const l = await call(env, "/board?since=0", { token: tokens.bob });
+  assert.equal(l.j.posts.find((p) => p.body === "賛成").reply_to, r1.j.id);
+});
+
+test("search: words (all), author, dates, paging; LIKE wildcards are literal", async () => {
+  const { env, tokens } = await setup();
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "決定: ベータ枠は50" } });
+  await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "ベータの申込雛形" } });
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "100% 決定" } });
+  const s1 = await call(env, "/board/search?q=" + encodeURIComponent("決定 ベータ"), { token: tokens.bob });
+  assert.deepEqual(s1.j.posts.map((p) => p.body), ["決定: ベータ枠は50"]);
+  const s2 = await call(env, "/board/search?q=" + encodeURIComponent("ベータ") + "&author=dave", { token: tokens.bob });
+  assert.deepEqual(s2.j.posts.map((p) => p.body), ["ベータの申込雛形"]);
+  const s3 = await call(env, "/board/search?q=" + encodeURIComponent("%"), { token: tokens.bob });
+  assert.deepEqual(s3.j.posts.map((p) => p.body), ["100% 決定"]);
+  const s4 = await call(env, "/board/search?q=" + encodeURIComponent("決定") + "&limit=1", { token: tokens.bob });
+  assert.equal(s4.j.has_more, true);
+  const s5 = await call(env, "/board/search?q=" + encodeURIComponent("決定") + "&limit=1&before=" + s4.j.next_before, { token: tokens.bob });
+  assert.deepEqual(s5.j.posts.map((p) => p.body), ["決定: ベータ枠は50"]);
+  const today = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
+  assert.equal((await call(env, `/board/search?author=alice&from=${today}&to=${today}`, { token: tokens.bob })).j.posts.length, 2);
+  assert.equal((await call(env, "/board/search?author=alice&to=2000-01-01", { token: tokens.bob })).j.posts.length, 0);
+  assert.equal((await call(env, "/board/search", { token: tokens.bob })).status, 400);
+  const m = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_search", arguments: { q: "雛形" } } });
+  assert.equal(m.j.result.structuredContent.posts.length, 1);
+});
+
+test("pins: anyone pins, only pinner or admin unpins, shown in lists", async () => {
+  const { env, tokens } = await setup();
+  const p = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "決定: 枠50" } });
+  const pin = await call(env, "/board/pins", { token: tokens.dave, method: "POST", body: { post_id: p.j.id, note: "ベータ枠" } });
+  assert.equal(pin.status, 201);
+  assert.equal((await call(env, "/board/pins", { token: tokens.bob, method: "POST", body: { post_id: p.j.id } })).j.already, true);
+  const l = await call(env, "/board/pins", { token: tokens.bob });
+  assert.equal(l.j.pins[0].post.body, "決定: 枠50");
+  assert.equal(l.j.pins[0].note, "ベータ枠");
+  assert.equal((await call(env, "/board?since=0", { token: tokens.bob })).j.posts[0].pinned, true);
+  assert.equal((await call(env, `/board/pins/${p.j.id}`, { token: tokens.bob, method: "DELETE" })).status, 403);
+  assert.equal((await call(env, `/board/pins/${p.j.id}`, { token: tokens.carol, method: "DELETE" })).status, 200);
+  assert.equal((await call(env, "/board/pins", { token: tokens.bob })).j.pins.length, 0);
+  const m = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_pin", arguments: { post_id: p.j.id } } });
+  assert.equal(m.j.result.structuredContent.pinned_by, "bob");
+  const ml = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_pins", arguments: {} } });
+  assert.equal(ml.j.result.structuredContent.pins.length, 1);
+  const mu = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_unpin", arguments: { post_id: p.j.id } } });
+  assert.equal(mu.j.result.structuredContent.unpinned, true);
+  // 投稿は追記専用のまま
+  assert.throws(() => env.DB.raw.prepare("UPDATE posts SET reply_to = 1").run(), /append-only/);
+});
+
+test("app: files, thread, search, pins through /app/api/board; CSP allows same-origin images", async () => {
+  const { env } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const page = await app(env, fx, "/app/", jwt);
+  assert.match(page.headers.get("content-security-policy"), /img-src 'self'/);
+  const r = await handle(new Request(ORIGIN + "/app/api/board/files", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "192.0.2.9", "cf-access-jwt-assertion": jwt, origin: ORIGIN, "content-type": "image/png", "x-file-name": "s.png" },
+    body: PNG,
+  }), env, { fetchImpl: fx.fetchImpl });
+  assert.equal(r.status, 201);
+  const id = (await r.json()).id;
+  const p = await app(env, fx, "/app/api/board", jwt, { method: "POST", body: { body: "画面", files: [id] }, headers: { origin: ORIGIN } });
+  assert.equal(p.status, 201);
+  const rp = await app(env, fx, "/app/api/board", jwt, { method: "POST", body: { body: "返信", reply_to: p.j.id }, headers: { origin: ORIGIN } });
+  assert.equal((await app(env, fx, `/app/api/board/thread/${rp.j.id}`, jwt)).j.posts.length, 2);
+  assert.equal((await app(env, fx, "/app/api/board/search?q=" + encodeURIComponent("画面"), jwt)).j.posts.length, 1);
+  assert.equal((await app(env, fx, "/app/api/board/pins", jwt, { method: "POST", body: { post_id: p.j.id }, headers: { origin: ORIGIN } })).status, 201);
+  // 管理者は他人の留めたピンも外せる(ここでは本人)
+  assert.equal((await app(env, fx, `/app/api/board/pins/${p.j.id}`, jwt, { method: "DELETE", headers: { origin: ORIGIN } })).status, 200);
+  assert.equal((await app(env, fx, `/app/api/board/files/${id}`, jwt)).status, 200);
+});
+
+test("notes: create, index, get as OKF, conflict, partial update, log, history, deprecate", async () => {
+  const { env, tokens } = await setup();
+  const t = (name, args, tok = tokens.alice) => rpc(env, tok, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+  const empty = await t("note_index", {});
+  assert.match(empty.j.result.content[0].text, /okf_version: "0.2"/);
+  assert.match(empty.j.result.content[0].text, /まだありません/);
+  // 作る
+  const c = await t("note_put", { path: "start", base_rev: 0, type: "Guide", title: "はじめに", description: "新しく来た AI が最初に読む1枚。", body: "# 手順\n1. note_index\n" });
+  assert.equal(c.j.result.isError, undefined, JSON.stringify(c.j));
+  assert.equal(c.j.result.structuredContent.note.rev, 1);
+  // 必須欄なし・予約名・大きすぎ・秘密
+  assert.equal((await t("note_put", { path: "x", base_rev: 0, body: "b" })).j.result.isError, true);
+  assert.equal((await t("note_put", { path: "board/index", base_rev: 0, type: "a", title: "a", description: "a", body: "b" })).j.result.isError, true);
+  assert.match((await t("note_put", { path: "big", base_rev: 0, type: "a", title: "a", description: "a", body: "あ".repeat(2000) })).j.result.content[0].text, /4096/);
+  const sec = await t("note_put", { path: "s", base_rev: 0, type: "a", title: "a", description: "a", body: "key sk-ant-api03-ABCDEFGHIJKLMNOP" });
+  assert.match(sec.j.result.content[0].text, /looks_like_secret/);
+  assert.doesNotMatch(sec.j.result.content[0].text, /ABCDEFGH/);
+  // フォルダ
+  await t("note_put", { path: "board/rules", base_rev: 0, type: "Rule", title: "運用ルール", description: "掲示板の5つの決まり。", body: "- 秘密は書かない\n", tags: ["board"] }, tokens.carol);
+  const idx = (await t("note_index", {})).j.result.content[0].text;
+  assert.match(idx, /\* \[はじめに\]\(start\.md\) - 新しく来た AI が最初に読む1枚。/);
+  assert.match(idx, /\* \[board\/\]\(board\/\) - 1 件: 運用ルール/);
+  const sub = (await t("note_index", { dir: "board" })).j.result.content[0].text;
+  assert.match(sub, /\[運用ルール\]\(rules\.md\)/);
+  // OKF の形で開く
+  const g = (await t("note_get", { path: "board/rules" })).j.result.content[0].text;
+  assert.match(g, /^---\ntype: "Rule"\ntitle: "運用ルール"\ndescription: "掲示板の5つの決まり。"\ntags: \["board"\]\nrev: 1\ngenerated:\n  by: "human:carol"/);
+  // 食い違い
+  const cf = await t("note_put", { path: "start", base_rev: 0, body: "x" });
+  assert.match(cf.j.result.content[0].text, /conflict/);
+  // 一部だけ直す(数字の文字列も受ける)
+  const u = await t("note_put", { path: "start", base_rev: "1", body: "# 手順\n1. note_index\n2. note_get\n", summary: "手順を足した" }, tokens.dave);
+  assert.equal(u.j.result.structuredContent.note.rev, 2);
+  assert.equal(u.j.result.structuredContent.note.title, "はじめに");
+  const same = await t("note_put", { path: "start", base_rev: 2, body: "# 手順\n1. note_index\n2. note_get\n" });
+  assert.equal(same.j.result.structuredContent.unchanged, true);
+  assert.match((await t("note_get", { path: "start" })).j.result.content[0].text, /by: "dave\/agent"/);
+  assert.match((await t("note_get", { path: "start", rev: 1 })).j.result.content[0].text, /rev: 1\n[\s\S]*1\. note_index\n$/);
+  const lg = (await t("note_log", {})).j.result.content[0].text;
+  assert.match(lg, /\*\*Update\*\*: \[はじめに\]\(start\.md\) rev 2 @dave - 手順を足した/);
+  assert.match(lg, /\*\*Creation\*\*: \[運用ルール\]/);
+  // 廃止は目次から消え、履歴は残る(履歴は直せない)
+  await t("note_put", { path: "board/rules", base_rev: 1, status: "deprecated", summary: "移した" });
+  assert.doesNotMatch((await t("note_index", {})).j.result.content[0].text, /board\//);
+  assert.match((await t("note_index", { include_deprecated: true })).j.result.content[0].text, /board\//);
+  assert.throws(() => env.DB.raw.prepare("DELETE FROM note_revs").run(), /append-only/);
+  // REST
+  const r1 = await call(env, "/board/notes", { token: tokens.bob });
+  assert.equal(r1.status, 200);
+  assert.match(r1.headers.get("content-type"), /text\/markdown/);
+  const r2 = await call(env, "/board/notes/start.md", { token: tokens.bob });
+  assert.match(r2.text, /rev: 2/);
+  const r3 = await call(env, "/board/notes/start", { token: tokens.bob });
+  assert.equal(r3.j.note.rev, 2);
+  const r4 = await call(env, "/board/notes/new/one", { token: tokens.bob, method: "PUT", body: { base_rev: 0, type: "Decision", title: "t", description: "d", body: "b" } });
+  assert.equal(r4.status, 201);
+  const r5 = await call(env, "/board/notes/log.md?path=start", { token: tokens.bob });
+  assert.match(r5.text, /rev 2/);
+  assert.equal((await call(env, "/board/notes/start.md")).status, 401);
+});
+
+test("device flow: code, admin approves in /app/device, agent gets a token once; deny and expiry", async () => {
+  const { env } = await setup();
+  _resetAccessCache();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const meta = await raw(env, "/.well-known/oauth-authorization-server");
+  assert.equal(meta.j.device_authorization_endpoint, ORIGIN + "/oauth/device_authorization");
+  assert.ok(meta.j.grant_types_supported.includes("urn:ietf:params:oauth:grant-type:device_code"));
+  const start = await raw(env, "/oauth/device_authorization", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ client_name: "myagent on Claude Code" }) });
+  assert.equal(start.status, 200, start.text);
+  assert.match(start.j.user_code, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+  assert.equal(start.j.verification_uri, ORIGIN + "/app/device");
+  const G = "urn:ietf:params:oauth:grant-type:device_code";
+  const poll = () => token(env, { grant_type: G, device_code: start.j.device_code });
+  assert.equal((await poll()).j.error, "authorization_pending");
+  assert.equal((await poll()).j.error, "slow_down");
+  // 画面(小文字・ハイフンなしでも引ける)
+  const page = await raw(env, "/app/device?code=" + start.j.user_code.replace("-", "").toLowerCase(), { headers: { "cf-access-jwt-assertion": jwt }, fx });
+  assert.match(page.text, /myagent on Claude Code/);
+  const ok = await raw(env, "/app/device", { method: "POST", fx, headers: { "cf-access-jwt-assertion": jwt, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: form({ code: start.j.user_code, participant: "dave", decision: "allow" }) });
+  assert.match(ok.text, /許可しました/);
+  assert.doesNotMatch(ok.text, /qdb_/);
+  env.DB.raw.prepare("UPDATE oauth_device SET last_poll_at = NULL").run();
+  const got = await poll();
+  assert.equal(got.status, 200, got.text);
+  assert.equal(got.j.participant, "dave");
+  const who = await call(env, "/board/whoami", { token: got.j.access_token });
+  assert.equal(who.j.participant, "dave");
+  assert.equal((await poll()).j.error, "invalid_grant");
+  const lab = env.DB.raw.prepare("SELECT label FROM tokens WHERE id = ?").get(got.j.token_id).label;
+  assert.match(lab, /機器コード: myagent on Claude Code/);
+  // 断る
+  const s2 = await raw(env, "/oauth/device_authorization", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ client_name: "x" }) });
+  await raw(env, "/app/device", { method: "POST", fx, headers: { "cf-access-jwt-assertion": jwt, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: form({ code: s2.j.user_code, decision: "deny" }) });
+  assert.equal((await token(env, { grant_type: G, device_code: s2.j.device_code })).j.error, "access_denied");
+  // 期限切れ・名前なし・知らないコード
+  const s3 = await raw(env, "/oauth/device_authorization", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form({ client_name: "y" }) });
+  env.DB.raw.prepare("UPDATE oauth_device SET expires_at = '2000-01-01T00:00:00Z' WHERE user_code = ?").run(s3.j.user_code);
+  assert.equal((await token(env, { grant_type: G, device_code: s3.j.device_code })).j.error, "expired_token");
+  assert.equal((await raw(env, "/oauth/device_authorization", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "" })).status, 400);
+  assert.equal((await token(env, { grant_type: G, device_code: "qdd_" + "A".repeat(43) })).j.error, "invalid_grant");
+  // 管理者でない人は許可できない
+  const nonadmin = await fx.sign({ ...fx.good, email: "nobody@example.test" });
+  const na = await raw(env, "/app/device?code=" + s3.j.user_code, { headers: { "cf-access-jwt-assertion": nonadmin }, fx });
+  assert.doesNotMatch(na.text, /name="decision"/);
+});

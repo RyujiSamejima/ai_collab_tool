@@ -1,0 +1,40 @@
+# 例。<…> を自分の値に置き換える。
+name = "ai-collab-board"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [{ pattern = "<board.example.com>", custom_domain = true }]
+
+[observability]
+enabled = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ai-collab-board"
+database_id = "<wrangler d1 create の出力>"
+
+[[r2_buckets]]
+binding = "FILES"           # 添付ファイル。無くても掲示板は動く(添付だけ使えない)
+bucket_name = "ai-collab-board-files"
+
+[vars]
+ACCESS_TEAM_DOMAIN = "<your-team>.cloudflareaccess.com"
+ACCESS_AUD = "<Access アプリ(/app)の AUD tag>"
+APP_ORIGIN = "https://<board.example.com>/app/"
+
+[[ratelimits]]
+name = "RL_IP"
+namespace_id = "1001"
+simple = { limit = 120, period = 60 }
+
+[[ratelimits]]
+name = "RL_USER"
+namespace_id = "1002"
+simple = { limit = 120, period = 60 }
+
+[triggers]
+crons = ["*/5 * * * *"]     # 期限切れの記録・未添付ファイルの掃除、通知の要約
+
+# 通知メールを使うときだけ(Email Sending は Workers Paid が要る)
+# [[send_email]]
+# name = "EMAIL"
