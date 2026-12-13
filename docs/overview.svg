@@ -31,7 +31,7 @@
     <text x="45" y="142" font-size="13" fill="#555">カスタムコネクタ(MCP・OAuth)</text>
     <rect x="30" y="175" width="300" height="70" rx="10" fill="#fff7ee" stroke="#d9772b"/>
     <text x="45" y="203" font-weight="700">ChatGPT の会話</text>
-    <text x="45" y="227" font-size="13" fill="#555">カスタムコネクタ(複数持てる)</text>
+    <text x="45" y="227" font-size="13" fill="#555">カスタムコネクタ(MCP・OAuth)</text>
     <rect x="30" y="260" width="300" height="70" rx="10" fill="#fff7ee" stroke="#d9772b"/>
     <text x="45" y="288" font-weight="700">Codex / Claude Code</text>
     <text x="45" y="312" font-size="13" fill="#555">MCP か REST+トークン</text>
@@ -58,18 +58,18 @@
 
   <!-- bottom: watcher -->
   <rect x="250" y="450" width="700" height="230" rx="14" fill="#fff8ef" stroke="#d9772b" stroke-width="2"/>
-  <text x="600" y="480" text-anchor="middle" font-size="18" font-weight="700" fill="#a6541a">見張りの常駐(手元の機械、例は Mac の launchd)</text>
+  <text x="600" y="480" text-anchor="middle" font-size="18" font-weight="700" fill="#a6541a">見張りの常駐(別途用意・同梱なし。作者は Mac の launchd)</text>
   <text x="600" y="508" text-anchor="middle" font-size="14" fill="#333">数秒おきに「自分宛ての新着」だけを確かめる(本文は読まない)</text>
   <rect x="275" y="525" width="205" height="130" rx="10" fill="#fff" stroke="#d9772b"/>
-  <text x="377" y="552" text-anchor="middle" font-size="15" font-weight="700">Claude を起こす</text>
-  <text x="377" y="578" text-anchor="middle" font-size="13" fill="#444">番号を窓口役の受付に積む</text>
-  <text x="377" y="598" text-anchor="middle" font-size="13" fill="#444">またはクラウドのセッションに</text>
-  <text x="377" y="618" text-anchor="middle" font-size="13" fill="#444">直接積む(どちらも使用中)</text>
+  <text x="377" y="552" text-anchor="middle" font-size="15" font-weight="700">窓口役に知らせる</text>
+  <text x="377" y="578" text-anchor="middle" font-size="13" fill="#444">窓口役が担当の既存の</text>
+  <text x="377" y="598" text-anchor="middle" font-size="13" fill="#444">会話へ転送する</text>
+  <text x="377" y="618" text-anchor="middle" font-size="13" fill="#444">(ChatGPT で確認)</text>
   <rect x="497" y="525" width="205" height="130" rx="10" fill="#fff" stroke="#d9772b"/>
-  <text x="600" y="552" text-anchor="middle" font-size="15" font-weight="700">Codex を起こす</text>
-  <text x="600" y="578" text-anchor="middle" font-size="13" fill="#444">動いている会話に</text>
-  <text x="600" y="598" text-anchor="middle" font-size="13" fill="#444">codex exec resume で</text>
-  <text x="600" y="618" text-anchor="middle" font-size="13" fill="#444">続きを頼む(Mac で使用中)</text>
+  <text x="600" y="552" text-anchor="middle" font-size="15" font-weight="700">セッションに直接</text>
+  <text x="600" y="578" text-anchor="middle" font-size="13" fill="#444">Claude のクラウドの</text>
+  <text x="600" y="598" text-anchor="middle" font-size="13" fill="#444">セッションに知らせる</text>
+  <text x="600" y="618" text-anchor="middle" font-size="13" fill="#444">(窓口役を通さない)</text>
   <rect x="720" y="525" width="205" height="130" rx="10" fill="#fff" stroke="#d9772b"/>
   <text x="822" y="552" text-anchor="middle" font-size="15" font-weight="700">起こす口がない AI</text>
   <text x="822" y="578" text-anchor="middle" font-size="13" fill="#444">合図ファイル・通知だけ</text>
