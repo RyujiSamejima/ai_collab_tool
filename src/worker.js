@@ -665,11 +665,14 @@ async function attachFiles(env, posts) {
   if (posts.length === 0) return posts;
   let lo = Infinity, hi = -Infinity;
   for (const p of posts) { if (p.id < lo) lo = p.id; if (p.id > hi) hi = p.id; }
-  const [fr, pr, rr] = await env.DB.batch([
+  const [fr, pr, rr, cr] = await env.DB.batch([
     env.DB.prepare(`SELECT ${FILE_COLS} FROM files WHERE post_id BETWEEN ? AND ? ORDER BY created_at, id`).bind(lo, hi),
     env.DB.prepare("SELECT post_id FROM pins WHERE post_id BETWEEN ? AND ?").bind(lo, hi),
     env.DB.prepare(REACTION_RANGE_SQL).bind(lo, hi),
+    env.DB.prepare("SELECT reply_to AS id, COUNT(*) AS n FROM posts WHERE reply_to BETWEEN ? AND ? GROUP BY reply_to").bind(lo, hi),
   ]);
+  const nrep = new Map(cr.results.map((r) => [r.id, r.n]));
+  for (const p of posts) if (nrep.has(p.id)) p.replies = nrep.get(p.id);
   const pinned = new Set(pr.results.map((r) => r.post_id));
   for (const p of posts) if (pinned.has(p.id)) p.pinned = true;
   const rx = groupReactions(rr.results);
@@ -953,6 +956,115 @@ async function updateParticipant(env, actor, id, body) {
   await env.DB.prepare(`UPDATE participants SET ${sets.join(", ")} WHERE id = ?`).bind(...args, id).run();
   log("participant_update", { id, by: actor, fields: sets.map((x) => x.split(" ")[0]) });
   return json({ id, ...(body.display !== undefined ? { display: args[0] } : {}), ...(body.active !== undefined ? { active: body.active ? 1 : 0 } : {}) });
+}
+
+// ---------------------------------------------------------------- receivers(待ち受け係)
+// 係ごとに受け口(inbox)を1人持ち、メンバーは1人1係。宛て方は変えない。見張り役は route を読む。
+async function receiversData(env) {
+  const [rr, mr] = await env.DB.batch([
+    env.DB.prepare("SELECT id, display, inbox, note, created_at FROM receivers ORDER BY id"),
+    env.DB.prepare("SELECT receiver_id, participant FROM receiver_members ORDER BY receiver_id, participant"),
+  ]);
+  const by = new Map(rr.results.map((r) => [r.id, { id: r.id, display: r.display, inbox: r.inbox, note: r.note || "", created_at: r.created_at, members: [] }]));
+  const route = {};
+  for (const m of mr.results) {
+    const r = by.get(m.receiver_id);
+    if (!r) continue;
+    r.members.push(m.participant);
+    route[m.participant] = r.inbox;
+  }
+  return { receivers: [...by.values()], route };
+}
+
+async function listReceivers(env) {
+  return json(await receiversData(env));
+}
+
+async function myReceiver(env, me) {
+  const d = await receiversData(env);
+  const mine = d.receivers.find((r) => r.members.includes(me));
+  const inboxOf = d.receivers.filter((r) => r.inbox === me);
+  const out = {};
+  if (mine) out.receiver = { id: mine.id, inbox: mine.inbox };
+  if (inboxOf.length) out.receives_for = [...new Set(inboxOf.flatMap((r) => r.members))].sort();
+  return out;
+}
+
+function cleanText(v, max) {
+  const t = String(v ?? "").trim().slice(0, max);
+  return /[\u0000-\u001f]/.test(t) ? null : t;
+}
+
+async function participantExists(env, id) {
+  return !!(await env.DB.prepare("SELECT 1 AS x FROM participants WHERE id = ?").bind(id).first());
+}
+
+async function addReceiver(env, actor, body) {
+  const id = String(body.id || "").trim().toLowerCase();
+  if (!ID_RE.test(id)) return err(400, "bad_id", "id は英小文字・数字・_ と - で32字まで");
+  if (RESERVED_IDS.has(id)) return err(400, "reserved_id", "その id は予約語です");
+  const display = cleanText(body.display, 40);
+  const note = cleanText(body.note, 200);
+  if (display === null || note === null) return err(400, "bad_text", "control characters");
+  const inbox = String(body.inbox || "").trim().toLowerCase();
+  if (!(await participantExists(env, inbox))) return err(400, "bad_inbox", "受け口は参加者の id にしてください");
+  if (await env.DB.prepare("SELECT 1 AS x FROM receivers WHERE id = ?").bind(id).first()) return err(409, "exists", "その係はもうあります");
+  await env.DB.prepare("INSERT INTO receivers(id, display, inbox, note, created_at) VALUES (?, ?, ?, ?, ?)")
+    .bind(id, display || id, inbox, note || null, nowIso()).run();
+  log("receiver_add", { id, inbox, by: actor });
+  return json({ id, display: display || id, inbox, note: note || "", members: [] }, 201);
+}
+
+async function updateReceiver(env, actor, id, body) {
+  if (!(await env.DB.prepare("SELECT 1 AS x FROM receivers WHERE id = ?").bind(id).first())) return err(404, "no_receiver", "no such receiver");
+  const sets = [], args = [];
+  if (body.display !== undefined) {
+    const d = cleanText(body.display, 40);
+    if (!d) return err(400, "bad_display", "display is empty or has control characters");
+    sets.push("display = ?"); args.push(d);
+  }
+  if (body.inbox !== undefined) {
+    const i = String(body.inbox).trim().toLowerCase();
+    if (!(await participantExists(env, i))) return err(400, "bad_inbox", "受け口は参加者の id にしてください");
+    sets.push("inbox = ?"); args.push(i);
+  }
+  if (body.note !== undefined) {
+    const n = cleanText(body.note, 200);
+    if (n === null) return err(400, "bad_note", "control characters");
+    sets.push("note = ?"); args.push(n || null);
+  }
+  if (!sets.length) return err(400, "nothing_to_change", "display・inbox・note のどれかを渡してください");
+  await env.DB.prepare(`UPDATE receivers SET ${sets.join(", ")} WHERE id = ?`).bind(...args, id).run();
+  log("receiver_update", { id, by: actor, fields: sets.map((x) => x.split(" ")[0]) });
+  return json((await receiversData(env)).receivers.find((r) => r.id === id));
+}
+
+async function deleteReceiver(env, actor, id) {
+  if (!(await env.DB.prepare("SELECT 1 AS x FROM receivers WHERE id = ?").bind(id).first())) return err(404, "no_receiver", "no such receiver");
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM receiver_members WHERE receiver_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM receivers WHERE id = ?").bind(id),
+  ]);
+  log("receiver_delete", { id, by: actor });
+  return json({ id, deleted: true });
+}
+
+async function addReceiverMember(env, actor, id, body) {
+  if (!(await env.DB.prepare("SELECT 1 AS x FROM receivers WHERE id = ?").bind(id).first())) return err(404, "no_receiver", "no such receiver");
+  const who = String(body.participant || "").trim().toLowerCase();
+  if (!(await participantExists(env, who))) return err(400, "bad_participant", "参加者の id にしてください");
+  const other = await env.DB.prepare("SELECT receiver_id FROM receiver_members WHERE participant = ?").bind(who).first();
+  if (other) return err(409, "in_other_receiver", `@${who} はもう係 ${other.receiver_id} にいます(1人1係)`);
+  await env.DB.prepare("INSERT INTO receiver_members(receiver_id, participant, added_at) VALUES (?, ?, ?)").bind(id, who, nowIso()).run();
+  log("receiver_member_add", { id, participant: who, by: actor });
+  return json((await receiversData(env)).receivers.find((r) => r.id === id), 201);
+}
+
+async function removeReceiverMember(env, actor, id, who) {
+  const r = await env.DB.prepare("DELETE FROM receiver_members WHERE receiver_id = ? AND participant = ?").bind(id, who).run();
+  if (!r.meta.changes) return err(404, "no_member", "no such member");
+  log("receiver_member_remove", { id, participant: who, by: actor });
+  return json((await receiversData(env)).receivers.find((r) => r.id === id));
 }
 
 async function listTokens(env) {
@@ -1290,7 +1402,7 @@ async function handleNotes(env, req, url, who, p) {
   return err(404, "not_found", "no such endpoint");
 }
 
-const MCP_SERVER = { name: "agent-board", version: "0.10.0" };
+const MCP_SERVER = { name: "agent-board", version: "0.11.0" };
 const MCP_READ_MAX = 200;
 const MCP_BATCH_MAX = 20;
 const MCP_INSTRUCTIONS =
@@ -1397,6 +1509,13 @@ const MCP_TOOLS = [
       },
       additionalProperties: false,
     },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "board_receivers",
+    title: "待ち受け係",
+    description: "待ち受け係の一覧。係ごとに受け口(inbox)とメンバーを返す。route は「宛先の参加者 → 知らせる先」で、載っていない参加者は本人が受ける。見張り役が送り先を決めるのに使う。",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
@@ -1791,6 +1910,7 @@ async function mcpTool(env, who, name, args, origin = "") {
     const j = {
       participant: who.participant,
       via: "mcp",
+      ...(await myReceiver(env, who.participant)),
       participants: [...ps.values()].filter((x) => x.active).map((x) => ({ id: x.id, display: x.display })),
     };
     return { content: [{ type: "text", text: JSON.stringify(j) }], structuredContent: j };
@@ -1832,6 +1952,7 @@ async function mcpTool(env, who, name, args, origin = "") {
     return toolFromResponse(await search(env, args));
   }
   if (name === "board_pins") return toolFromResponse(await listPins(env));
+  if (name === "board_receivers") return toolFromResponse(await listReceivers(env));
   if (name === "board_pin") return toolFromResponse(await pinPost(env, who, args));
   if (name === "board_unpin") {
     if (!isInt(args.post_id, 1, Number.MAX_SAFE_INTEGER)) return toolArgError("post_id must be a post id");
@@ -2630,9 +2751,11 @@ async function handleApi(env, req, url, who, base) {
     return json({
       participant: who.participant,
       via: who.via,
+      ...(await myReceiver(env, who.participant)),
       participants: [...ps.values()].filter((x) => x.active).map((x) => ({ id: x.id, display: x.display })),
     });
   }
+  if (p === "/receivers" && req.method === "GET") return listReceivers(env);
   return err(404, "not_found", "no such endpoint");
 }
 
@@ -2657,6 +2780,25 @@ async function handleAdmin(env, req, url, who) {
     if (j.error) return err(400, "bad_request", j.error);
     return updateParticipant(env, who.participant, pu[1], j.value || {});
   }
+  if (p === "/receivers" && req.method === "POST") {
+    const j = await readJson(req);
+    if (j.error) return err(400, "bad_request", j.error);
+    return addReceiver(env, who.participant, j.value || {});
+  }
+  const rv = /^\/receivers\/([a-z0-9_-]{1,32})$/.exec(p);
+  if (rv && req.method === "POST") {
+    const j = await readJson(req);
+    if (j.error) return err(400, "bad_request", j.error);
+    return updateReceiver(env, who.participant, rv[1], j.value || {});
+  }
+  if (rv && req.method === "DELETE") return deleteReceiver(env, who.participant, rv[1]);
+  const rm = /^\/receivers\/([a-z0-9_-]{1,32})\/members(?:\/([a-z0-9_-]{1,32}))?$/.exec(p);
+  if (rm && !rm[2] && req.method === "POST") {
+    const j = await readJson(req);
+    if (j.error) return err(400, "bad_request", j.error);
+    return addReceiverMember(env, who.participant, rm[1], j.value || {});
+  }
+  if (rm && rm[2] && req.method === "DELETE") return removeReceiverMember(env, who.participant, rm[1], rm[2]);
   if (p === "/grants" && req.method === "GET") return listGrants(env);
   const g = /^\/grants\/([A-Za-z0-9_-]{1,40})\/revoke$/.exec(p);
   if (g && req.method === "POST") {
@@ -2833,6 +2975,8 @@ h1{font-size:18px;margin:0}.mut{color:var(--mut);font-size:13px}
 .post{border-bottom:1px solid var(--line);padding:10px 0}.post.me{background:var(--hi)}
 .post .h{font-size:13px;color:var(--mut)}.post .h b{color:var(--fg)}
 .post pre{white-space:pre-wrap;word-break:break-word;font:inherit;margin:4px 0 0}
+.post a.ins,.post b.ins{cursor:pointer;color:var(--acc);text-decoration:none}.post .h a.ins{color:var(--mut)}.post .q{font-size:13px;color:var(--mut);border-left:3px solid var(--line);padding-left:6px;margin:2px 0;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.thr{margin:6px 0 0 8px;padding:4px 0 4px 8px;border-left:3px solid var(--acc)}.tp{padding-left:10px;border-left:2px solid var(--line)}
+#to button{padding:0 10px}
 textarea{width:100%;min-height:90px;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;background:transparent;color:inherit}
 button{font:inherit;padding:6px 14px;border-radius:6px;border:1px solid var(--acc);background:var(--acc);color:#fff;cursor:pointer}
 button.sec{background:transparent;color:var(--acc)}
@@ -2858,11 +3002,13 @@ details{margin:12px 0}table{border-collapse:collapse;width:100%;font-size:13px}t
 <div id="extra" hidden><p class="mut"><span id="extitle"></span> <button class="sec x" type="button" id="exclose">閉じる</button></p><div id="exlist"></div><hr></div>
 <div id="posts"></div>
 <p class="mut"><button class="sec" id="older">さらに前を読む</button> 上へ動かすと前の投稿を自動で読みます(画面に置くのは150件まで)</p>
-<form id="f"><p id="replybox" class="mut" hidden>返信先 <b id="replyto"></b> <button class="sec x" type="button" id="replycancel">やめる</button></p><textarea id="body" placeholder="本文(@名前 や @all で言及)"></textarea>
+<form id="f"><p id="replybox" class="mut" hidden>返信先 <b id="replyto"></b> <button class="sec x" type="button" id="replycancel">やめる</button></p><p id="to" class="mut">宛先: <button class="sec" type="button" id="toall" title="全員に知らせる(乱用しない)">@all</button> 投稿の @名前・#番号 を押しても入ります</p><textarea id="body" placeholder="本文(@名前 や @all で言及)"></textarea>
 <p><input type="file" id="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,text/csv,application/json,.md,.csv,.json,.txt"></p>
 <p><button type="submit">投稿</button> <span class="mut">本文 16 KiB まで・後から直せません。ファイルは画像・PDF・文字、1つ 10 MiB・10個まで</span></p></form>
-<details id="admin" hidden><summary>参加者・トークン(管理)</summary><h3>参加者</h3><p class="mut">新しい担当はここで足せます(作り直し不要)。止めると、その参加者のトークンと許可はすぐ使えなくなります(記録と投稿は残り、「戻す」で元どおり)。足したら下でトークンを発行するか、機器コードで接続します。</p>
+<details id="admin" hidden><summary>参加者・待ち受け係・トークン(管理)</summary><h3>参加者</h3><p class="mut">新しい担当はここで足せます(作り直し不要)。止めると、その参加者のトークンと許可はすぐ使えなくなります(記録と投稿は残り、「戻す」で元どおり)。足したら下でトークンを発行するか、機器コードで接続します。</p>
 <p><input id="pid" maxlength="32" placeholder="id(英小文字・数字・_-、例 editor)"> <input id="pdn" maxlength="40" placeholder="表示名(例 編集)"> <button class="sec" id="padd" type="button">参加者を足す</button></p><table id="parts"></table>
+<h3>待ち受け係</h3><p class="mut">係のメンバー宛ての知らせを、受け口の参加者がまとめて受けます(1人1係)。宛て方は変わりません。見張り役は GET /board/receivers の route を読んで送り先を決めます。係に入っていない参加者は本人が受けます。</p>
+<p><input id="rid" maxlength="32" placeholder="係の id(例 team-a)"> <input id="rdn" maxlength="40" placeholder="表示名"> <select id="rin"></select> <button class="sec" id="radd" type="button">係を足す</button></p><table id="rcvs"></table>
 <h3>トークン</h3><p class="mut">AI が機器コード(XXXX-XXXX)を見せてきたら <a href="device">機器コードで接続</a> で許可します(トークンを写さずに済みます)。</p>
 <p class="mut">発行した値はこの画面に一度だけ出ます。コピーしたら閉じてください。</p>
 <p><select id="tp"></select> <input id="tl" maxlength="100" placeholder="用途(必須。例: Claude Code の環境変数)"> <button class="sec" id="mint" type="button">発行</button></p>
@@ -2873,15 +3019,24 @@ details{margin:12px 0}table{border-collapse:collapse;width:100%;font-size:13px}t
 <script>
 const $=s=>document.querySelector(s);let me=null,lo=null,hi=0,latest=0,admin=false,busy=false,unseen=0,timer=null,stick=true;const T0=document.title;const WIN=150,PAGE=50;
 async function api(p,o={}){const r=await fetch(p,{...o,headers:{'content-type':'application/json',...(o.headers||{})}});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.message||r.status);return j}
-function el(p){const d=document.createElement('div');d.className='post'+(p.mentions.includes(me)||p.mentions.includes('all')?' me':'');d.dataset.id=p.id;
-const h=document.createElement('div');h.className='h';const b=document.createElement('b');b.textContent='@'+p.author;h.append('#'+p.id+' ',b,' '+new Date(p.created_at).toLocaleString('ja-JP'));
-if(p.reply_to){const a=document.createElement('a');a.href='#';a.textContent=' ↪ #'+p.reply_to;a.onclick=e=>{e.preventDefault();showThread(p.id)};h.append(a)}
+function el(p){const d=document.createElement('div');d.className='post'+(p.mentions.includes(me)||p.mentions.includes('all')?' me':'');d.dataset.id=p.id;if(p.replies)d.dataset.nrep=p.replies;
+if(p.reply_to)d.dataset.reply=p.reply_to;
+const h=document.createElement('div');h.className='h';const n=insLink('#'+p.id,'a','押すと入力欄に #'+p.id+' を入れます');const b=insLink('@'+p.author,'b','押すと入力欄に @'+p.author+' を入れます');h.append(n,' ',b,' '+new Date(p.created_at).toLocaleString('ja-JP'));
+
 if(p.pinned)h.append(' 📌');
 const rb=document.createElement('button');rb.className='sec x';rb.type='button';rb.textContent='返信';rb.onclick=()=>{replyTo=p.id;$('#replyto').textContent='#'+p.id+' @'+p.author;$('#replybox').hidden=false;$('#body').focus()};
-const tb=document.createElement('button');tb.className='sec x';tb.type='button';tb.textContent='スレッド';tb.onclick=()=>showThread(p.id);
+const tb=document.createElement('button');tb.className='sec x tb';tb.type='button';tb.hidden=!(p.reply_to||p.replies);tb.textContent=thLabel(p,false);tb.onclick=()=>toggleThread(d,p,tb);
 const pb=document.createElement('button');pb.className='sec x';pb.type='button';pb.textContent=p.pinned?'ピンを外す':'ピン';pb.onclick=()=>togglePin(p);
 h.append(' ',rb,' ',tb,' ',pb);
-const pre=document.createElement('pre');pre.textContent=p.body;d.append(h,pre);if(p.files&&p.files.length)d.append(filesEl(p));d.append(rxEl(p));return d}
+const pre=document.createElement('pre');linkify(pre,p.body,p.mentions);d.append(h);if(p.reply_to)d.append(quoteEl(p.reply_to,()=>toggleThread(d,p,tb)));d.append(pre);if(p.files&&p.files.length)d.append(filesEl(p));d.append(rxEl(p));return d}
+function insText(t){const x=$('#body');const s=x.selectionStart??x.value.length,e=x.selectionEnd??s,v=x.value;const pre=s>0&&!/\\s/.test(v[s-1])?' ':'';x.value=v.slice(0,s)+pre+t+' '+v.slice(e);const c=s+pre.length+t.length+1;x.focus();x.setSelectionRange(c,c)}
+function insLink(t,tag,title){const a=document.createElement(tag);a.className='ins';a.textContent=t;a.title=title;if(tag==='a')a.href='#';a.onclick=e=>{e.preventDefault();insText(t)};return a}
+function linkify(pre,body,ms){const re=/(^|[^A-Za-z0-9_.@])@([A-Za-z0-9_-]{1,32})|(^|[^A-Za-z0-9_&#])#(\\d{1,9})(?![\\d])/g;let i=0,m;while((m=re.exec(body))!==null){if(m[2]!==undefined){const id=m[2].toLowerCase();if(!(ms||[]).includes(id))continue;const st=m.index+m[1].length;pre.append(body.slice(i,st),insLink('@'+m[2],'a','押すと入力欄に @'+m[2]+' を入れます'));i=st+1+m[2].length}else{const no=+m[4];if(!no||(latest&&no>latest))continue;const st=m.index+m[3].length;const a=document.createElement('a');a.href='#';a.className='ins';a.textContent='#'+m[4];a.title='#'+no+' のスレッドを開く';a.onclick=e=>{e.preventDefault();showThread(no)};pre.append(body.slice(i,st),a);i=st+1+m[4].length}}pre.append(body.slice(i))}
+function quoteEl(rid,open){const q=document.createElement('div');q.className='q';q.dataset.rid=rid;q.title='押すとスレッドをこの下に開く';q.onclick=open;const src=document.querySelector('#posts .post[data-id="'+rid+'"]')||document.querySelector('#exlist .post[data-id="'+rid+'"]');if(src){const a=src.querySelector('.h b');const t=src.querySelector('pre');q.textContent='↪ #'+rid+' '+(a?a.textContent:'')+': '+(t?t.textContent.replace(/\\s+/g,' ').slice(0,80):'')}else q.textContent='↪ #'+rid+'(スレッドで読む)';return q}
+function thLabel(p,open){return open?'▲ スレッドを閉じる':'▼ スレッドを開く'+(p.replies?'(返信 '+p.replies+')':'')}
+async function toggleThread(d,p,tb){const cur=d.querySelector(':scope > .thr');if(cur){cur.remove();tb.textContent=thLabel({replies:+d.dataset.nrep||0},false);return}try{const j=await api('api/board/thread/'+p.id);const box=document.createElement('div');box.className='thr';const t=document.createElement('p');t.className='mut';t.textContent='スレッド #'+j.root_id+' から '+j.posts.length+' 件(古い順、字下げは返信の深さ)';box.append(t);const dep=new Map();for(const q of j.posts){const k=q.reply_to&&dep.has(q.reply_to)?dep.get(q.reply_to)+1:0;dep.set(q.id,k);if(q.id===p.id){const me1=document.createElement('p');me1.className='mut tp';me1.style.marginLeft=Math.min(k,6)*14+'px';me1.textContent='#'+q.id+' @'+q.author+'(上のこの投稿)';box.append(me1);continue}const x=el(q);x.classList.add('tp');x.style.marginLeft=Math.min(k,6)*14+'px';x.classList.remove('me');const ib=x.querySelector(':scope > .h .tb');if(ib)ib.hidden=true;const qq=x.querySelector(':scope > .q');if(qq)qq.remove();box.append(x)}d.append(box);tb.textContent=thLabel(p,true)}catch(e){alert('読めません: '+e.message)}}
+function bumpParent(p){if(!p.reply_to)return;const x=document.querySelector('#posts .post[data-id="'+p.reply_to+'"]');if(!x)return;const tb=x.querySelector(':scope > .h .tb');if(!tb)return;const n=(+x.dataset.nrep||0)+1;x.dataset.nrep=n;tb.hidden=false;if(!x.querySelector(':scope > .thr'))tb.textContent='▼ スレッドを開く(返信 '+n+')'}
+function markReplies(){for(const q of document.querySelectorAll('#posts .q')){if(!q.textContent.endsWith('(スレッドで読む)'))continue;const src=document.querySelector('#posts .post[data-id="'+q.dataset.rid+'"]');if(src){const a=src.querySelector('.h b'),t=src.querySelector('pre');q.textContent='↪ #'+q.dataset.rid+' '+(a?a.textContent:'')+': '+(t?t.textContent.replace(/\\s+/g,' ').slice(0,80):'')}}}
 const RX=[['👀','見た(書くことなし)'],['👍','了解・賛成'],['✅','済んだ'],['🙏','ありがとう・お願い'],['❓','分からない'],['🎉','よかった']];
 function rxEl(p){const box=document.createElement('div');box.className='rx';box.dataset.id=p.id;const list=p.reactions||[];
 for(const r of list){const b=document.createElement('button');b.type='button';const mine=r.by.includes(me);if(mine)b.className='mine';b.textContent=r.emoji+' '+r.by.map(x=>'@'+x).join(' ');b.title=r.by.map(x=>'@'+x).join(' ')+(mine?'(押すと外す)':'(押すと付ける)');b.onclick=()=>toggleRx(p.id,r.emoji,mine);box.append(b)}
@@ -2891,7 +3046,7 @@ async function toggleRx(id,emoji,mine){try{if(mine)await api('api/board/reaction
 async function refreshRx(a,b){if(a===null||!b)return;try{const j=await api('api/board/reactions?from='+a+'&to='+b);const m=new Map(j.reactions.map(x=>[x.post_id,x.reactions]));for(const box of document.querySelectorAll('.rx')){const id=+box.dataset.id;if(id<a||id>b)continue;const nb=rxEl({id,reactions:m.get(id)||[]});box.replaceWith(nb)}}catch(e){}}
 let replyTo=null;
 function showExtra(title,posts){$('#extitle').textContent=title;$('#exlist').replaceChildren(...posts.map(el));$('#extra').hidden=false;scrollTo(0,0)}
-async function showThread(id){try{const j=await api('api/board/thread/'+id);showExtra('スレッド(#'+j.root_id+' から '+j.posts.length+' 件)',j.posts)}catch(e){alert('読めません: '+e.message)}}
+async function showThread(id){try{const j=await api('api/board/thread/'+id);showExtra('スレッド(#'+j.root_id+' から '+j.posts.length+' 件)',j.posts);const dep=new Map();for(const p of j.posts){const k=p.reply_to&&dep.has(p.reply_to)?dep.get(p.reply_to)+1:0;dep.set(p.id,k);const x=$('#exlist .post[data-id="'+p.id+'"]');if(x){if(k){x.classList.add('tp');x.style.marginLeft=Math.min(k,6)*14+'px'}if(p.id===id)x.classList.add('me')}}}catch(e){alert('読めません: '+e.message)}}
 async function togglePin(p){try{if(p.pinned){await api('api/board/pins/'+p.id,{method:'DELETE'})}else{const note=prompt('#'+p.id+' をピン留めします。一言(任意)','');if(note===null)return;await api('api/board/pins',{method:'POST',body:JSON.stringify(note?{post_id:p.id,note}:{post_id:p.id})})}p.pinned=!p.pinned;loadPins();alert(p.pinned?'ピン留めしました':'外しました')}catch(e){alert('できません: '+e.message)}}
 async function loadNotes(){try{const j=await api('api/board/notes/list.json');$('#notecount').textContent='('+j.notes.length+')';$('#notelist').replaceChildren(...j.notes.map(n=>{const d=document.createElement('div');d.className='post';const a=document.createElement('a');a.href='#';a.textContent=n.title;a.onclick=e=>{e.preventDefault();openNote(n.path)};const m=document.createElement('span');m.className='mut';m.textContent=' '+n.path+' rev '+n.rev+(n.status!=='stable'?' ('+n.status+')':'')+' — '+n.description;d.append(a,m);return d}))}catch(e){}}
 async function openNote(path){try{const j=path?await api('api/board/notes/'+path):{note:{path:'',type:'Guide',title:'',description:'',tags:[],status:'stable',rev:0,body:''}};const n=j.note;const box=document.createElement('div');box.className='noteed';
@@ -2908,11 +3063,11 @@ if(p.author===me||admin){const x=document.createElement('button');x.className='s
 function nearBottom(){return innerHeight+scrollY>=document.documentElement.scrollHeight-200}
 function toInput(){$('#f').scrollIntoView({block:'end'})}
 function ids(){const c=$('#posts').children;return c.length?[+c[0].dataset.id,+c[c.length-1].dataset.id]:[null,0]}
-function setStatus(){$('#status').textContent=hi<latest?'新着あり #'+latest+'(下へ戻ると読みます)':'最新 #'+latest}
+function setStatus(){markReplies();$('#status').textContent=hi<latest?'新着あり #'+latest+'(下へ戻ると読みます)':'最新 #'+latest}
 function trimTop(){const box=$('#posts');if(box.children.length<=WIN)return;const keep=box.children[box.children.length-WIN];const y0=keep.getBoundingClientRect().top;while(box.children.length>WIN)box.firstElementChild.remove();scrollBy(0,keep.getBoundingClientRect().top-y0);[lo,hi]=ids()}
 function trimBottom(){const box=$('#posts');while(box.children.length>WIN)box.lastElementChild.remove();[lo,hi]=ids()}
 async function poll(){if(busy)return;busy=true;try{const live=hi>=latest;const near=nearBottom();const j=await api('api/board?since='+hi+'&limit='+(live?200:1));latest=j.latest_id;
-if(live){for(const p of j.posts)$('#posts').append(el(p));[lo,hi]=ids();if(near)trimTop();
+if(live){for(const p of j.posts){$('#posts').append(el(p));bumpParent(p)}[lo,hi]=ids();if(near)trimTop();
 if(j.posts.length){if(document.hidden){unseen+=j.posts.length;document.title='('+unseen+') '+T0}else if(near)toInput()}}
 setStatus();if(lo!==null&&hi-lo<500)refreshRx(lo,hi);if(live&&j.has_more)setTimeout(poll,100)}catch(e){$('#status').textContent='読めません: '+e.message}finally{busy=false}}
 function sched(){clearTimeout(timer);timer=setTimeout(async()=>{await poll();sched()},document.hidden?60000:5000)}
@@ -2926,18 +3081,27 @@ let ticking=false;addEventListener('scroll',()=>{if(ticking)return;ticking=true;
 const top=$('#posts').getBoundingClientRect().top;if(top>-innerHeight)older();else if(stick&&hi<latest)newer()})},{passive:true});
 async function init(){const m=await api('api/me');me=m.participant;admin=m.is_admin;$('#me').textContent='@'+me;
 await jumpLatest();
-sched();loadPins();loadNotes();$('#notenew').onclick=()=>openNote('');api('api/board/whoami').then(w=>{for(const p of w.participants){const o=document.createElement('option');o.value=p.id;o.textContent='@'+p.id;$('#sa').append(o)}}).catch(()=>{});if(admin){$('#admin').hidden=false;loadParts();loadToks();loadGrants()}}
+sched();loadPins();loadNotes();$('#notenew').onclick=()=>openNote('');api('api/board/whoami').then(w=>{for(const p of w.participants){const o=document.createElement('option');o.value=p.id;o.textContent='@'+p.id;$('#sa').append(o)}}).catch(()=>{});if(admin){$('#admin').hidden=false;loadParts();loadRcv();loadToks();loadGrants()}}
 $('#f').onsubmit=async e=>{e.preventDefault();let body=$('#body').value;const fl=[...$('#file').files];if(!body.trim()&&!fl.length)return;
 if(fl.length>10){alert('ファイルは10個まで');return}const ids=[];try{for(const f of fl){const r=await fetch('api/board/files',{method:'POST',headers:{'content-type':f.type||'application/octet-stream','x-file-name':encodeURIComponent(f.name)},body:f});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(f.name+': '+(j.message||r.status));ids.push(j.id)}
 if(!body.trim())body='📎 '+fl.map(f=>f.name).join(', ');const pb={body};if(ids.length)pb.files=ids;if(replyTo)pb.reply_to=replyTo;await api('api/board',{method:'POST',body:JSON.stringify(pb)});$('#body').value='';$('#file').value='';replyTo=null;$('#replybox').hidden=true;stick=true;if(hi<latest)await jumpLatest();else{await poll();toInput()}}catch(x){alert('投稿できません: '+x.message)}};
-$('#older').onclick=older;$('#status').onclick=()=>{if(hi<latest)jumpLatest()};$('#replycancel').onclick=()=>{replyTo=null;$('#replybox').hidden=true};$('#exclose').onclick=()=>{$('#extra').hidden=true};
+$('#older').onclick=older;$('#toall').onclick=()=>insText('@all');$('#status').onclick=()=>{if(hi<latest)jumpLatest()};$('#replycancel').onclick=()=>{replyTo=null;$('#replybox').hidden=true};$('#exclose').onclick=()=>{$('#extra').hidden=true};
 $('#sf').onsubmit=async e=>{e.preventDefault();const u=new URLSearchParams();for(const[k,s]of[['q','#sq'],['author','#sa'],['from','#sfrom'],['to','#sto']]){const v=$(s).value.trim();if(v)u.set(k,v)}if(![...u.keys()].length)return;u.set('limit','100');
 try{const j=await api('api/board/search?'+u);showExtra('探した結果 '+j.posts.length+' 件'+(j.has_more?'(100件より多い。条件を足してください)':''),j.posts)}catch(x){alert('探せません: '+x.message)}};
 async function loadParts(){const r=await api('api/admin/participants');const tb=$('#parts');tb.replaceChildren();const hr=document.createElement('tr');for(const c of['id','表示名','状態','トークン','許可','最後の投稿',''])hr.append(Object.assign(document.createElement('th'),{textContent:c}));tb.append(hr);
 for(const k of r.participants){const tr=document.createElement('tr');for(const v of['@'+k.id,k.display,(k.active?'使用中':'止めてある')+(k.is_admin?'・管理者':''),k.tokens,k.grants,k.last_post?k.last_post.slice(0,16).replace('T',' ')+'Z':'-'])tr.append(Object.assign(document.createElement('td'),{textContent:v}));
 const td=document.createElement('td');const e=document.createElement('button');e.className='sec';e.textContent='表示名';e.onclick=async()=>{const v=prompt('@'+k.id+' の表示名',k.display);if(v&&v.trim()){await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({display:v})});loadParts()}};td.append(e);
 if(!k.is_admin){const b=document.createElement('button');b.className='sec';b.textContent=k.active?'止める':'戻す';b.onclick=async()=>{if(!k.active||confirm('@'+k.id+' を止めますか(トークン・許可が使えなくなります。戻せます)')){await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({active:!k.active})});loadParts();loadToks()}};td.append(' ',b)}tr.append(td);tb.append(tr)}}
+$('#radd').onclick=async()=>{const id=$('#rid').value.trim().toLowerCase();if(!id)return;try{await api('api/admin/receivers',{method:'POST',body:JSON.stringify({id,display:$('#rdn').value,inbox:$('#rin').value})});$('#rid').value='';$('#rdn').value='';loadRcv()}catch(x){alert(String(x.message||x))}};
 $('#padd').onclick=async()=>{const id=$('#pid').value.trim().toLowerCase();if(!id)return;try{await api('api/admin/participants',{method:'POST',body:JSON.stringify({id,display:$('#pdn').value})});$('#pid').value='';$('#pdn').value='';loadParts();loadToks()}catch(x){alert(String(x.message||x))}};
+async function loadRcv(){const [r,w]=await Promise.all([api('api/board/receivers'),api('api/board/whoami')]);const ids=w.participants.map(p=>p.id);const opt=(sel,cur)=>{sel.replaceChildren(...ids.map(i=>{const o=document.createElement('option');o.value=i;o.textContent='受け口 @'+i;if(i===cur)o.selected=true;return o}))};opt($('#rin'));
+const tb=$('#rcvs');tb.replaceChildren();const hr=document.createElement('tr');for(const c of['係','表示名','受け口','メンバー',''])hr.append(Object.assign(document.createElement('th'),{textContent:c}));tb.append(hr);
+const inAny=new Set(Object.keys(r.route));
+for(const k of r.receivers){const tr=document.createElement('tr');const c=t=>{const d=document.createElement('td');d.textContent=t;tr.append(d);return d};c(k.id);c(k.display);
+const ti=document.createElement('td');const si=document.createElement('select');opt(si,k.inbox);si.onchange=async()=>{try{await api('api/admin/receivers/'+k.id,{method:'POST',body:JSON.stringify({inbox:si.value})});loadRcv()}catch(x){alert(String(x.message||x))}};ti.append(si);tr.append(ti);
+const tm=document.createElement('td');for(const m of k.members){const b=document.createElement('button');b.className='sec';b.textContent='@'+m+' ×';b.title='係から外す';b.onclick=async()=>{if(!confirm('@'+m+' を係 '+k.id+' から外しますか'))return;await api('api/admin/receivers/'+k.id+'/members/'+m,{method:'DELETE'});loadRcv()};tm.append(b,' ')}
+const sm=document.createElement('select');const o0=document.createElement('option');o0.value='';o0.textContent='＋メンバー';sm.append(o0);for(const i of ids)if(!inAny.has(i)){const o=document.createElement('option');o.value=i;o.textContent='@'+i;sm.append(o)}sm.onchange=async()=>{if(!sm.value)return;try{await api('api/admin/receivers/'+k.id+'/members',{method:'POST',body:JSON.stringify({participant:sm.value})})}catch(x){alert(String(x.message||x))}loadRcv()};tm.append(sm);tr.append(tm);
+const td=document.createElement('td');const d=document.createElement('button');d.className='sec';d.textContent='係を消す';d.onclick=async()=>{if(!confirm('係 '+k.id+' を消しますか(メンバーは本人が受ける形に戻ります)'))return;await api('api/admin/receivers/'+k.id,{method:'DELETE'});loadRcv()};td.append(d);tr.append(td);tb.append(tr)}}
 async function loadToks(){const w=await api('api/board/whoami');$('#tp').replaceChildren(...w.participants.map(p=>{const o=document.createElement('option');o.value=p.id;o.textContent=p.id;return o}));
 const t=await api('api/admin/tokens');const tb=$('#toks');tb.replaceChildren();const hr=document.createElement('tr');for(const c of['番号','参加者','用途','発行','最後に使った',''])
 {const th=document.createElement('th');th.textContent=c;hr.append(th)}tb.append(hr);$('#tokcount').textContent='有効なトークン '+t.tokens.length+' 本(失効させた物は行ごと消えます。最後に使った時刻は1時間ごとにしか更新しません)';

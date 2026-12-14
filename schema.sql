@@ -216,3 +216,20 @@ CREATE TABLE IF NOT EXISTS reactions (
   created_at  TEXT NOT NULL,
   PRIMARY KEY (post_id, participant, emoji)
 );
+
+-- 待ち受け係(2026-12-14)。足すだけ。宛て方(mentions)は変えない。
+-- 見張り役は GET /board/receivers の route を読み、宛先の参加者ごとに知らせる先(受け口)を決める。
+CREATE TABLE IF NOT EXISTS receivers (
+  id         TEXT PRIMARY KEY,                           -- 例 squalo
+  display    TEXT NOT NULL,
+  inbox      TEXT NOT NULL REFERENCES participants(id),  -- 受け口の参加者
+  note       TEXT,                                       -- ひとこと(秘密は書かない)
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS receiver_members (
+  receiver_id TEXT NOT NULL REFERENCES receivers(id),
+  participant TEXT NOT NULL REFERENCES participants(id),
+  added_at    TEXT NOT NULL,
+  PRIMARY KEY (receiver_id, participant),
+  UNIQUE (participant)                                   -- 1人は1つの係だけ
+);

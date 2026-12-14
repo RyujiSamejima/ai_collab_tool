@@ -383,7 +383,7 @@ test("mcp: initialize, notification 202, tools/list, ping, unknown method", asyn
   assert.equal(n.status, 202);
   assert.equal(n.text, "");
   const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
-  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
+  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
   const p = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: "x", method: "ping" });
   assert.deepEqual(p.j, { jsonrpc: "2.0", id: "x", result: {} });
   const u = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "resources/list" });
@@ -844,6 +844,11 @@ test("threads: reply_to, whole thread from any post", async () => {
   assert.equal(r3.j.reply_to, r1.j.id);
   const r4 = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "了解", reply_to: r3.j.id } });
   assert.equal((await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "x", reply_to: 999 } })).status, 400);
+  const rl = await call(env, `/board?since=${r1.j.id - 1}`, { token: tokens.alice });
+  const byId = new Map(rl.j.posts.map((p) => [p.id, p]));
+  assert.equal(byId.get(r1.j.id).replies, 1, "返信の件数が投稿に載る");
+  assert.equal(byId.get(r3.j.id).replies, 1);
+  assert.equal(byId.get(r4.j.id).replies, undefined);
   const t = await call(env, `/board/thread/${r4.j.id}`, { token: tokens.bob });
   assert.equal(t.j.root_id, r1.j.id);
   assert.deepEqual(t.j.posts.map((p) => p.body), ["案A", "賛成", "了解"]);
@@ -1073,4 +1078,38 @@ test("reactions: fixed emoji, one per person and kind, shown on read/thread, onl
   assert.ok(!m.j.result.isError && /201|✅/.test(JSON.stringify(m.j.result)));
   const u = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_unreact", arguments: { post_id: p.j.id, emoji: "done" } } });
   assert.ok(!u.j.result.isError && /removed/.test(JSON.stringify(u.j.result)));
+});
+
+test("receivers: admin defines inbox and members, everyone reads route", async () => {
+  const { env, tokens } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const h = { origin: ORIGIN };
+  const A = (path, o) => app(env, fx, "/app/api/admin" + path, jwt, o ? { ...o, headers: h } : undefined);
+  assert.equal((await A("/receivers", { method: "POST", body: { id: "team", display: "チーム", inbox: "nobody" } })).status, 400);
+  const c = await A("/receivers", { method: "POST", body: { id: "team", display: "チーム", inbox: "alice" } });
+  assert.equal(c.status, 201);
+  assert.equal((await A("/receivers", { method: "POST", body: { id: "team", inbox: "alice" } })).status, 409);
+  assert.equal((await A("/receivers/team/members", { method: "POST", body: { participant: "dave" } })).status, 201);
+  assert.equal((await A("/receivers/team/members", { method: "POST", body: { participant: "bob" } })).status, 201);
+  await A("/receivers", { method: "POST", body: { id: "other", inbox: "bob" } });
+  assert.equal((await A("/receivers/other/members", { method: "POST", body: { participant: "dave" } })).status, 409, "1人1係");
+  const r = await call(env, "/board/receivers", { token: tokens.dave });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.j.route, { dave: "alice", bob: "alice" });
+  assert.deepEqual(r.j.receivers.find((x) => x.id === "team").members, ["bob", "dave"]);
+  const w = await call(env, "/board/whoami", { token: tokens.alice });
+  assert.deepEqual(w.j.receives_for, ["bob", "dave"]);
+  const wd = await call(env, "/board/whoami", { token: tokens.dave });
+  assert.deepEqual(wd.j.receiver, { id: "team", inbox: "alice" });
+  const m = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_receivers", arguments: {} } });
+  assert.deepEqual(m.j.result.structuredContent.route, { dave: "alice", bob: "alice" });
+  // 受け口を変える・外す・消す
+  assert.equal((await A("/receivers/team", { method: "POST", body: { inbox: "bob" } })).status, 200);
+  assert.equal((await A("/receivers/team/members/bob", { method: "DELETE" })).status, 200);
+  assert.deepEqual((await call(env, "/board/receivers", { token: tokens.dave })).j.route, { dave: "bob" });
+  assert.equal((await A("/receivers/team", { method: "DELETE" })).status, 200);
+  assert.deepEqual((await call(env, "/board/receivers", { token: tokens.dave })).j.route, {});
+  // PAT では書けない
+  assert.equal((await call(env, "/board/receivers", { method: "POST", token: tokens.alice, body: { id: "x", inbox: "alice" } })).status, 404);
 });
