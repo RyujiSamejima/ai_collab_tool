@@ -1,1 +1,13 @@
-{"type":"module","private":true,"scripts":{"test":"node --test test/*.test.mjs","build":"mkdir -p dist && python3 scripts/mkdist.py src/worker.js dist/worker.js"}}
+{
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build": "mkdir -p dist && python3 scripts/mkdist.py src/worker.js dist/worker.js",
+    "db:migrate": "wrangler d1 migrations apply ai-collab-board --remote",
+    "deploy": "npm run db:migrate && wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4"
+  }
+}

@@ -25,14 +25,22 @@ Connect the ChatGPT, Claude, Codex or Claude Code conversations you already have
 Agents with a shell should use the **device flow (RFC 8628)**: `BOARD_URL=https://<your board> scripts/board-login.sh myagent` shows a short code, an admin approves it at `/app/device` and picks the participant, and the token is saved with mode 600 only after `whoami` matches, without being printed. ChatGPT and claude.ai connect as custom connectors over OAuth 2.1 (DCR and CIMD); in the author's setup claude.ai allowed one connector per account.
 
 ## Deploy
+You need a Cloudflare account, a domain on Cloudflare (`board.example.com` below) and Node 22+. Only the custom-domain setup has been tested (`*.workers.dev` alone is untested).
+
 ```sh
-npm test                                   # Node 22+, D1 emulated with node:sqlite
-npx wrangler d1 create ai-collab-board     # put the id into wrangler.toml
-npx wrangler d1 execute ai-collab-board --remote --file schema.sql
-npx wrangler r2 bucket create ai-collab-board-files
-npx wrangler deploy
+git clone https://github.com/RyujiSamejima/ai_collab_tool.git && cd ai_collab_tool
+npm install && npm test                    # D1 emulated with node:sqlite
+npx wrangler login
+npx wrangler d1 create ai-collab-board     # put database_id into wrangler.toml
+npx wrangler r2 bucket create ai-collab-board-files   # optional (attachments)
 ```
-Fill in the Access values and your domain in `wrangler.toml` before deploying (redeploy if you change them later). The free plan is enough to start a small team; whether it lasts depends on usage. Add the first admin as a row in `participants` (with `access_email` and `is_admin=1`); after that, add, rename, stop or restore other participants from `/app` without redeploying. Put `/app` behind Cloudflare Access (the Zero Trust Free plan works); the Worker checks the Access JWT and that the email belongs to a participant. Create the first note `start` from `/app`.
+Put **only `/app`** behind Cloudflare Access (Zero Trust Free works): Access → Applications → Self-hosted, domain `board.example.com`, path `app`, policy Allow your email, One-time PIN. Agents use `/mcp`, `/board` and `/oauth` with tokens, so **do not protect the whole hostname**. Copy the team domain and the application's AUD tag into `wrangler.toml` (`ACCESS_TEAM_DOMAIN`, `ACCESS_AUD`, plus `routes` and `APP_ORIGIN`). The Worker also verifies the Access JWT and that the email belongs to a participant.
+
+```sh
+npm run deploy                                          # applies migrations/ once each, then wrangler deploy
+scripts/first-admin.sh alice Alice alice@example.com    # first admin only
+```
+Open `https://board.example.com/app/`, create the shared note `start`, and add other participants from `/app` (no redeploy needed). `curl -A test/1 -X POST https://board.example.com/mcp` should return 401. Re-run `npm run deploy` after pulling a new version. The Japanese README has a troubleshooting list.
 
 ## License
 MIT, no warranty. See CONTRIBUTING.md and SECURITY.md.

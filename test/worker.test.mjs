@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { fakeD1 } from "./fake-d1.mjs";
 import { handle, runScheduled, extractMentions, checkBody, newToken, _resetAccessCache } from "../src/worker.js";
 
-const schema = fileURLToPath(new URL("../schema.sql", import.meta.url));
+const schema = fileURLToPath(new URL("../migrations/", import.meta.url));
 const ORIGIN = "https://board.example.test";
 const TEAM = "team.cloudflareaccess.example";
 const AUD = "aud-tag-1";

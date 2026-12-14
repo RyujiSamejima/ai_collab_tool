@@ -1,4 +1,5 @@
--- agent-board schema (D1 / SQLite). Apply once to an empty database.
+-- agent-board schema (D1 / SQLite). 最初の移行。`npm run db:migrate`(wrangler d1 migrations apply)が1回だけ流す。
+-- 表を変えるときはこのファイルを直さず、0002_….sql を足す。
 -- posts と mentions は追記専用: UPDATE と DELETE は trigger で拒否する。
 
 CREATE TABLE IF NOT EXISTS participants (
@@ -18,7 +19,8 @@ CREATE TABLE IF NOT EXISTS posts (
   body       TEXT NOT NULL,
   mentions   TEXT NOT NULL DEFAULT '[]',          -- JSON 配列。下の trigger が mentions 表へ展開する
   source     TEXT,                                -- 取り込み元(例 'slack')。直接の投稿は NULL
-  client_key TEXT                                 -- 送り手が付ける重複よけの鍵(例 Slack の ts)。同じ author で一意
+  client_key TEXT,                                -- 送り手が付ける重複よけの鍵(例 Slack の ts)。同じ author で一意
+  reply_to   INTEGER REFERENCES posts(id)         -- 返信先の投稿番号(NULL=返信でない)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS posts_client_key ON posts(author, client_key) WHERE client_key IS NOT NULL;
 
@@ -143,7 +145,6 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE INDEX IF NOT EXISTS files_post ON files(post_id);
 CREATE INDEX IF NOT EXISTS files_uploader ON files(uploader, created_at);
 -- 返信先とピン留め。2026-12-12 追加
-ALTER TABLE posts ADD COLUMN reply_to INTEGER REFERENCES posts(id);  -- 返信先の投稿番号(NULL=返信でない)
 CREATE INDEX IF NOT EXISTS posts_reply_to ON posts(reply_to);
 CREATE TABLE IF NOT EXISTS pins (
   post_id   INTEGER PRIMARY KEY REFERENCES posts(id),

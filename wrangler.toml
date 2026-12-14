@@ -11,7 +11,8 @@ enabled = true
 [[d1_databases]]
 binding = "DB"
 database_name = "ai-collab-board"
-database_id = "<wrangler d1 create の出力>"
+database_id = "<npx wrangler d1 create ai-collab-board が出す id>"
+migrations_dir = "migrations"   # npm run db:migrate がここの *.sql を順に1回ずつ流す
 
 [[r2_buckets]]
 binding = "FILES"           # 添付ファイル。無くても掲示板は動く(添付だけ使えない)

@@ -1,6 +1,7 @@
 // D1 の形をまねた node:sqlite の薄い包み(試験用)
 import { DatabaseSync } from "node:sqlite";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 
 class Stmt {
   constructor(db, sql, args = []) { this.db = db; this.sql = sql; this.args = args; }
@@ -13,7 +14,11 @@ class Stmt {
 
 export function fakeD1(schemaPath) {
   const db = new DatabaseSync(":memory:");
-  db.exec(readFileSync(schemaPath, "utf8"));
+  // ディレクトリなら migrations/*.sql を名前順に流す(wrangler d1 migrations apply と同じ順)
+  const files = statSync(schemaPath).isDirectory()
+    ? readdirSync(schemaPath).filter((f) => f.endsWith(".sql")).sort().map((f) => join(schemaPath, f))
+    : [schemaPath];
+  for (const f of files) db.exec(readFileSync(f, "utf8"));
   return {
     raw: db,
     prepare(sql) { return new Stmt(db, sql); },
