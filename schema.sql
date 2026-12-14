@@ -208,3 +208,11 @@ CREATE TABLE IF NOT EXISTS oauth_device (
   expires_at  TEXT NOT NULL,
   last_poll_at TEXT
 );
+-- 投稿への絵文字のリアクション(👀 👍 ✅ 🙏 ❓ 🎉)。2026-12-14 追加。足すだけ(今ある表は変えない)
+CREATE TABLE IF NOT EXISTS reactions (
+  post_id     INTEGER NOT NULL REFERENCES posts(id),
+  participant TEXT NOT NULL REFERENCES participants(id),
+  emoji       TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (post_id, participant, emoji)
+);

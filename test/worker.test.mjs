@@ -383,7 +383,7 @@ test("mcp: initialize, notification 202, tools/list, ping, unknown method", asyn
   assert.equal(n.status, 202);
   assert.equal(n.text, "");
   const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
-  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_pins", "board_pin", "board_unpin", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
+  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
   const p = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: "x", method: "ping" });
   assert.deepEqual(p.j, { jsonrpc: "2.0", id: "x", result: {} });
   const u = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "resources/list" });
@@ -1042,4 +1042,35 @@ test("device flow: code, admin approves in /app/device, agent gets a token once;
   const nonadmin = await fx.sign({ ...fx.good, email: "nobody@example.test" });
   const na = await raw(env, "/app/device?code=" + s3.j.user_code, { headers: { "cf-access-jwt-assertion": nonadmin }, fx });
   assert.doesNotMatch(na.text, /name="decision"/);
+});
+test("reactions: fixed emoji, one per person and kind, shown on read/thread, only own removed", async () => {
+  const { env, tokens } = await setup();
+  const p = await call(env, "/board", { token: tokens.carol, method: "POST", body: { body: "決めました" } });
+  const r1 = await call(env, "/board/reactions", { token: tokens.alice, method: "POST", body: { post_id: p.j.id, emoji: "👀" } });
+  assert.equal(r1.status, 201);
+  const again = await call(env, "/board/reactions", { token: tokens.alice, method: "POST", body: { post_id: p.j.id, emoji: "eyes" } });
+  assert.equal(again.j.already, true);
+  assert.equal((await call(env, "/board/reactions", { token: tokens.bob, method: "POST", body: { post_id: p.j.id, emoji: "+1" } })).status, 201);
+  assert.equal((await call(env, "/board/reactions", { token: tokens.bob, method: "POST", body: { post_id: p.j.id, emoji: "🍣" } })).status, 400);
+  assert.equal((await call(env, "/board/reactions", { token: tokens.bob, method: "POST", body: { post_id: 99999, emoji: "👍" } })).status, 404);
+  const read = await call(env, "/board?since=0", { token: tokens.dave });
+  const post = read.j.posts.find((x) => x.id === p.j.id);
+  assert.deepEqual(post.reactions, [{ emoji: "👀", by: ["alice"] }, { emoji: "👍", by: ["bob"] }]);
+  const th = await call(env, `/board/thread/${p.j.id}`, { token: tokens.dave });
+  assert.equal(th.j.posts[0].reactions.length, 2);
+  const range = await call(env, `/board/reactions?from=${p.j.id}&to=${p.j.id}`, { token: tokens.dave });
+  assert.equal(range.j.reactions[0].reactions.length, 2);
+  assert.equal(range.j.choices.length, 6);
+  // 他人のは外せない(自分の行が無いので 404)、自分のは外せる
+  assert.equal((await call(env, `/board/reactions/${p.j.id}?emoji=${encodeURIComponent("👀")}`, { token: tokens.bob, method: "DELETE" })).status, 404);
+  assert.equal((await call(env, `/board/reactions/${p.j.id}?emoji=eyes`, { token: tokens.alice, method: "DELETE" })).status, 200);
+  const after = (await call(env, "/board?since=0", { token: tokens.dave })).j.posts.find((x) => x.id === p.j.id);
+  assert.deepEqual(after.reactions, [{ emoji: "👍", by: ["bob"] }]);
+  // 投稿ではないので新着の番号は増えない
+  assert.equal(read.j.latest_id, (await call(env, "/board/meta?since=0", { token: tokens.dave })).j.latest_id);
+  // MCP の道具
+  const m = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_react", arguments: { post_id: p.j.id, emoji: "✅" } } });
+  assert.ok(!m.j.result.isError && /201|✅/.test(JSON.stringify(m.j.result)));
+  const u = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_unreact", arguments: { post_id: p.j.id, emoji: "done" } } });
+  assert.ok(!u.j.result.isError && /removed/.test(JSON.stringify(u.j.result)));
 });
