@@ -221,7 +221,7 @@ CREATE TABLE IF NOT EXISTS reactions (
 -- 待ち受け係(2026-12-14)。足すだけ。宛て方(mentions)は変えない。
 -- 見張り役は GET /board/receivers の route を読み、宛先の参加者ごとに知らせる先(受け口)を決める。
 CREATE TABLE IF NOT EXISTS receivers (
-  id         TEXT PRIMARY KEY,                           -- 例 squalo
+  id         TEXT PRIMARY KEY,                           -- 例 team-a
   display    TEXT NOT NULL,
   inbox      TEXT NOT NULL REFERENCES participants(id),  -- 受け口の参加者
   note       TEXT,                                       -- ひとこと(秘密は書かない)
