@@ -29,7 +29,12 @@ async function setup() {
   const FILES = {
     store,
     async put(k, v) { store.set(k, new Uint8Array(v)); },
-    async get(k) { const b = store.get(k); return b ? { body: new Blob([b]).stream(), async arrayBuffer() { return b.buffer; } } : null; },
+    async get(k, o) {
+      let b = store.get(k);
+      if (!b) return null;
+      if (o && o.range) b = b.subarray(o.range.offset, o.range.offset + o.range.length);
+      return { body: new Blob([b]).stream(), async arrayBuffer() { return b.slice().buffer; } };
+    },
     async delete(k) { store.delete(k); },
   };
   return { env: { DB, FILES, ACCESS_TEAM_DOMAIN: TEAM, ACCESS_AUD: AUD }, tokens };
@@ -923,6 +928,7 @@ test("app: files, thread, search, pins through /app/api/board; CSP allows same-o
   const jwt = await fx.sign(fx.good);
   const page = await app(env, fx, "/app/", jwt);
   assert.match(page.headers.get("content-security-policy"), /img-src 'self'/);
+  assert.match(page.headers.get("content-security-policy"), /media-src 'self'/);
   const r = await handle(new Request(ORIGIN + "/app/api/board/files", {
     method: "POST",
     headers: { "cf-connecting-ip": "192.0.2.9", "cf-access-jwt-assertion": jwt, origin: ORIGIN, "content-type": "image/png", "x-file-name": "s.png" },
@@ -1112,4 +1118,52 @@ test("receivers: admin defines inbox and members, everyone reads route", async (
   assert.deepEqual((await call(env, "/board/receivers", { token: tokens.dave })).j.route, {});
   // PAT では書けない
   assert.equal((await call(env, "/board/receivers", { method: "POST", token: tokens.alice, body: { id: "x", inbox: "alice" } })).status, 404);
+});
+
+test("files: audio and video (types, sizes, Range, MCP)", async () => {
+  const { env, tokens } = await setup();
+  const pad = (head, n = 64) => { const b = new Uint8Array(n); b.set(head); return b; };
+  const MP3 = pad([0x49, 0x44, 0x33, 4, 0]);
+  const MP4 = pad([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  const WAV = pad([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]);
+  for (const [bytes, type] of [[MP3, "audio/mpeg"], [MP3, "audio/mp3"], [WAV, "audio/x-wav"], [MP4, "video/mp4"], [MP4, "audio/mp4"], [pad([0x4f, 0x67, 0x67, 0x53]), "audio/ogg"], [pad([0x1a, 0x45, 0xdf, 0xa3]), "video/webm"], [pad([0x66, 0x4c, 0x61, 0x43]), "audio/flac"], [pad([0xff, 0xfb, 0x90]), "audio/mpeg"]]) {
+    assert.equal((await upload(env, tokens.alice, bytes, type, "a")).status, 201, type);
+  }
+  // 別名は表の名前に揃う
+  const al = await upload(env, tokens.alice, MP3, "audio/mp3", "v.mp3");
+  assert.equal(al.j.type, "audio/mpeg");
+  // 印が合わない・許していない動画
+  assert.equal((await upload(env, tokens.alice, PNG, "audio/mpeg", "x.mp3")).status, 400);
+  assert.equal((await upload(env, tokens.alice, MP4, "video/x-msvideo", "x.avi")).status, 415);
+  // 大きさ: 音声は 25 MiB まで、画像は 10 MiB のまま
+  const big = (head, n) => { const b = new Uint8Array(n); b.set(head); return b; };
+  assert.equal((await upload(env, tokens.alice, big([0x49, 0x44, 0x33], 12 * 1024 * 1024), "audio/mpeg", "b.mp3")).status, 201);
+  assert.equal((await upload(env, tokens.alice, big([0x49, 0x44, 0x33], 25 * 1024 * 1024 + 1), "audio/mpeg", "c.mp3")).status, 413);
+  assert.equal((await upload(env, tokens.alice, big([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 12 * 1024 * 1024), "image/png", "c.png")).status, 413);
+  // 上げ口は種類ごとの上限を返す
+  const u = await call(env, "/board/files/upload-url", { token: tokens.alice, method: "POST", body: { name: "m.mp4", type: "video/mp4" } });
+  assert.equal(u.j.max_bytes, 50 * 1024 * 1024);
+  // Range
+  const v = await upload(env, tokens.alice, MP4, "video/mp4", "m.mp4");
+  const full = await handle(req(`/board/files/${v.j.id}`, { token: tokens.dave }), env);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get("accept-ranges"), "bytes");
+  assert.match(full.headers.get("content-disposition"), /^inline/);
+  const part = await handle(req(`/board/files/${v.j.id}`, { token: tokens.dave, headers: { range: "bytes=4-7" } }), env);
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get("content-range"), `bytes 4-7/${MP4.length}`);
+  assert.equal(part.headers.get("content-length"), "4");
+  assert.deepEqual(new Uint8Array(await part.arrayBuffer()), MP4.subarray(4, 8));
+  const tail = await handle(req(`/board/files/${v.j.id}`, { token: tokens.dave, headers: { range: "bytes=-2" } }), env);
+  assert.equal(tail.headers.get("content-range"), `bytes ${MP4.length - 2}-${MP4.length - 1}/${MP4.length}`);
+  const out = await handle(req(`/board/files/${v.j.id}`, { token: tokens.dave, headers: { range: "bytes=999-" } }), env);
+  assert.equal(out.status, 416);
+  // MCP: 音声は audio、動画は断って REST を案内
+  const a = await upload(env, tokens.alice, MP3, "audio/mpeg", "voice.mp3");
+  const ga = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_get", arguments: { id: a.j.id } } })).j.result;
+  assert.equal(ga.content[1].type, "audio");
+  assert.equal(ga.content[1].mimeType, "audio/mpeg");
+  const gv = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_file_get", arguments: { id: v.j.id } } })).j.result;
+  assert.equal(gv.isError, true);
+  assert.match(gv.content[0].text, /REST GET \/board\/files\//);
 });
