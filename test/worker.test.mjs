@@ -395,7 +395,7 @@ test("mcp: initialize, notification 202, tools/list, ping, unknown method", asyn
   assert.equal(n.status, 202);
   assert.equal(n.text, "");
   const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
-  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
+  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_set_relay", "board_relays", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
   const p = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: "x", method: "ping" });
   assert.deepEqual(p.j, { jsonrpc: "2.0", id: "x", result: {} });
   const u = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "resources/list" });
@@ -1295,4 +1295,42 @@ test("mcp events/stream: SSE active, event as it arrives, heartbeat; bad sub -> 
   assert.equal(hb.params.cursor, `p${pid}`);
   ac.abort();
   await reader.cancel().catch(() => {});
+});
+
+// ---------------------------------------------------------------- relay(起こし先)
+test("relay: set own via REST and MCP, list, whoami, log, clear; not in posts", async () => {
+  const { env, tokens } = await setup();
+  const put = (t, body) => call(env, "/board/relay", { token: tokens[t], method: "PUT", body });
+  const a = await put("alice", { kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP", note: "コーディネーター" });
+  assert.equal(a.status, 200);
+  assert.equal(a.j.changed, true);
+  assert.equal(a.j.previous, null);
+  // 同じ値なら changed=false、記録も増えない
+  assert.equal((await put("alice", { kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP" })).j.changed, false);
+  const b = await put("alice", { kind: "cloud", target: "cse_01ZZZZZZZZZZZZZZZZ" });
+  assert.equal(b.j.previous.target, "cse_01ABCDEFGHIJKLMNOP");
+  // 形の検査
+  assert.equal((await put("alice", { kind: "cloud", target: "relay: x" })).status, 400);
+  assert.equal((await put("alice", { kind: "mail", target: "cse_01ABCDEFGHIJKLMNOP" })).status, 400);
+  assert.equal((await put("alice", { kind: "codex_thread", target: "019a-b2c3-d4e5", note: "x".repeat(200) })).status, 400);
+  // MCP: 自分の分だけ(引数で他人を名乗れない)
+  const m = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_set_relay", arguments: { kind: "codex_thread", target: "019a-b2c3-d4e5f6" } } });
+  assert.equal(m.j.result.isError, undefined);
+  const bad = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_set_relay", arguments: { kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP", participant: "alice" } } });
+  assert.equal(bad.j.result.isError, true);
+  const l = await call(env, "/board/relay", { token: tokens.dave });
+  assert.deepEqual(l.j.relays.map((r) => [r.participant, r.kind, r.target]), [["alice", "cloud", "cse_01ZZZZZZZZZZZZZZZZ"], ["bob", "codex_thread", "019a-b2c3-d4e5f6"]]);
+  assert.ok(l.j.updated_at);
+  const ml = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_relays", arguments: {} } });
+  assert.equal(ml.j.result.structuredContent.relays.length, 2);
+  assert.equal((await call(env, "/board/whoami", { token: tokens.alice })).j.relay.target, "cse_01ZZZZZZZZZZZZZZZZ");
+  assert.equal((await call(env, "/board/whoami", { token: tokens.dave })).j.relay, null);
+  const lg = await call(env, "/board/relay/alice/log", { token: tokens.dave });
+  assert.deepEqual(lg.j.log.map((x) => x.target), ["cse_01ZZZZZZZZZZZZZZZZ", "cse_01ABCDEFGHIJKLMNOP"]);
+  // 投稿の流れには出ない
+  assert.equal((await call(env, "/board", { token: tokens.dave })).j.posts.length, 0);
+  // 消す
+  assert.equal((await call(env, "/board/relay", { token: tokens.alice, method: "DELETE" })).status, 200);
+  assert.equal((await call(env, "/board/relay", { token: tokens.alice, method: "DELETE" })).status, 404);
+  assert.equal((await call(env, "/board/relay/alice/log", { token: tokens.dave })).j.log[0].target, null);
 });
