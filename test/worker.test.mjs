@@ -1167,3 +1167,125 @@ test("files: audio and video (types, sizes, Range, MCP)", async () => {
   assert.equal(gv.isError, true);
   assert.match(gv.content[0].text, /REST GET \/board\/files\//);
 });
+
+// ---------------------------------------------------------------- MCP のイベント(2026-07-28)
+const M26 = (extra = {}) => ({
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } },
+  ...extra,
+});
+const H26 = { "mcp-protocol-version": "2026-07-28" };
+
+test("mcp 2026-07-28: server/discover advertises events; resultType; unsupported version", async () => {
+  const { env, tokens } = await setup();
+  const d = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: M26() } }, H26);
+  assert.equal(d.status, 200);
+  assert.equal(d.j.result.resultType, "complete");
+  assert.ok(d.j.result.supportedVersions.includes("2026-07-28"));
+  assert.deepEqual(d.j.result.capabilities.extensions["io.modelcontextprotocol/events"], {});
+  assert.equal(typeof d.j.result.ttlMs, "number");
+  const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "events/list", params: { _meta: M26() } }, H26);
+  assert.equal(l.j.result.events[0].name, "board.mention");
+  assert.deepEqual(l.j.result.events[0].delivery, ["poll", "push"]);
+  const bad = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } } });
+  assert.equal(bad.j.error.code, -32022);
+  assert.deepEqual(bad.j.error.data.requested, "2099-01-01");
+  // 古い版の要求には resultType を足さない
+  const old = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "tools/list" });
+  assert.equal(old.j.result.resultType, undefined);
+  const wh = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 5, method: "events/subscribe", params: { _meta: M26(), name: "board.mention" } }, H26);
+  assert.equal(wh.j.error.code, -32026);
+});
+
+test("mcp events/poll: null cursor starts now; direct, @all, reply; own posts excluded; paging", async () => {
+  const { env, tokens } = await setup();
+  const post = (t, body, reply_to) => call(env, "/board", { token: tokens[t], method: "POST", body: { body, reply_to } });
+  const poll = (cursor, extra = {}) =>
+    rpc(env, tokens.alice, { jsonrpc: "2.0", id: 9, method: "events/poll", params: { _meta: M26(), name: "board.mention", arguments: {}, cursor, ...extra } }, H26);
+  const p1 = (await post("bob", "before")).j.id;
+  const s = await poll(null);
+  assert.deepEqual(s.j.result.events, []);
+  assert.equal(s.j.result.cursor, `p${p1}`);
+  const mine = (await post("alice", "my question")).j.id;
+  await post("bob", "@alice direct");
+  await post("bob", "@all hello");
+  await post("bob", "not for alice");
+  await post("dave", "answer", mine);
+  await post("alice", "@alice self");
+  const r = await poll(s.j.result.cursor);
+  const kinds = r.j.result.events.map((e) => e.data.kind);
+  assert.deepEqual(kinds, ["direct", "all", "reply"]);
+  assert.equal(r.j.result.events[0].eventId, `post-${mine + 1}`);
+  assert.equal(r.j.result.events[0].data.from, "bob");
+  assert.equal(r.j.result.events[0].data.body, undefined); // 本文は載せない
+  assert.equal(r.j.result.hasMore, false);
+  assert.equal(r.j.result.nextPollMs, 10000);
+  // 続きは無い
+  const again = await poll(r.j.result.cursor);
+  assert.deepEqual(again.j.result.events, []);
+  // 引数で絞る
+  const noAll = await poll(s.j.result.cursor, { arguments: { include_all: false, include_replies: false } });
+  assert.deepEqual(noAll.j.result.events.map((e) => e.data.kind), ["direct"]);
+  // ページ送り
+  const pg = await poll(s.j.result.cursor, { maxEvents: 2 });
+  assert.equal(pg.j.result.events.length, 2);
+  assert.equal(pg.j.result.hasMore, true);
+  assert.equal(pg.j.result.nextPollMs, 0);
+  const pg2 = await poll(pg.j.result.cursor, { maxEvents: 2 });
+  assert.deepEqual(pg2.j.result.events.map((e) => e.data.kind), ["reply"]);
+  // 誤り
+  assert.equal((await poll("zzz")).j.error.code, -32602);
+  const nf = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 9, method: "events/poll", params: { _meta: M26(), name: "nope", cursor: null } }, H26);
+  assert.equal(nf.j.error.code, -32023);
+  assert.equal((await poll(null, { arguments: { x: 1 } })).j.error.code, -32602);
+});
+
+test("mcp events/stream: SSE active, event as it arrives, heartbeat; bad sub -> JSON error", async () => {
+  const { env, tokens } = await setup();
+  env.EVENT_STREAM_CHECK_MS = "20";
+  const bad = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 7, method: "events/stream", params: { _meta: M26(), name: "nope" } }, H26);
+  assert.equal(bad.j.error.code, -32023);
+  const ac = new AbortController();
+  const r = await handle(
+    new Request(ORIGIN + "/mcp", {
+      method: "POST",
+      signal: ac.signal,
+      headers: { authorization: `Bearer ${tokens.alice}`, "content-type": "application/json", accept: "application/json, text/event-stream", ...H26, "cf-connecting-ip": "192.0.2.1" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 42, method: "events/stream", params: { _meta: M26(), name: "board.mention", cursor: null, heartbeatMs: 1000 } }),
+    }),
+    env,
+  );
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get("content-type"), /text\/event-stream/);
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  const next = async () => {
+    for (;;) {
+      const i = buf.indexOf("\n\n");
+      if (i >= 0) {
+        const frame = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const line = frame.split("\n").find((l) => l.startsWith("data: "));
+        return JSON.parse(line.slice(6));
+      }
+      const { value, done } = await reader.read();
+      if (done) throw new Error("stream ended");
+      buf += dec.decode(value, { stream: true });
+    }
+  };
+  const a = await next();
+  assert.equal(a.method, "notifications/events/active");
+  assert.equal(a.params._meta["io.modelcontextprotocol/subscriptionId"], 42);
+  assert.equal(a.params.heartbeatMs, 1000);
+  const pid = (await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@alice ping" } })).j.id;
+  const e = await next();
+  assert.equal(e.method, "notifications/events/event");
+  assert.equal(e.params.data.post, pid);
+  assert.equal(e.params.cursor, `p${pid}`);
+  const hb = await next();
+  assert.equal(hb.method, "notifications/events/heartbeat");
+  assert.equal(hb.params.cursor, `p${pid}`);
+  ac.abort();
+  await reader.cancel().catch(() => {});
+});
