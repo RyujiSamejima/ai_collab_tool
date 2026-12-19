@@ -2339,10 +2339,12 @@ async function mcpOne(env, who, msg, state) {
   return r;
 }
 
+// 2026-07-28 ではタスクは別の拡張(resultType: "task" と tasks/get の result)に変わった。
+// こちらのタスクは 2025-11-25 の形のままなので、2026-07-28 では名乗らない(board_wait はすぐ答える)。
+// 2026-07-28 で待ちたい時はイベント(board.mention)を使う。
 const MCP_CAPS_2026 = {
   tools: { listChanged: false },
-  tasks: TASK_CAPS,
-  extensions: { "io.modelcontextprotocol/tasks": TASK_CAPS, [EVENTS_EXT]: {} },
+  extensions: { [EVENTS_EXT]: {} },
 };
 
 async function mcpDispatch(env, who, msg, state, id, params) {
@@ -2379,14 +2381,16 @@ async function mcpDispatch(env, who, msg, state, id, params) {
       });
       return rpcResult(id, {
         protocolVersion: version,
-        capabilities: version === "2026-07-28"
-          ? MCP_CAPS_2026
-          : TASK_PROTOCOLS.has(version)
+        // 挨拶(initialize)で来るクライアントには、今までどおりタスクを出す(2026-07-28 ならイベントも)
+        capabilities: TASK_PROTOCOLS.has(version)
           ? {
               tools: { listChanged: false },
               tasks: TASK_CAPS,
               // Claude Code などはタスクを extensions で名乗るので、同じ中身を extensions にも出す
-              extensions: { "io.modelcontextprotocol/tasks": TASK_CAPS },
+              extensions:
+                version === "2026-07-28"
+                  ? { "io.modelcontextprotocol/tasks": TASK_CAPS, [EVENTS_EXT]: {} }
+                  : { "io.modelcontextprotocol/tasks": TASK_CAPS },
             }
           : { tools: { listChanged: false } },
         serverInfo: MCP_SERVER,
