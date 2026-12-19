@@ -1334,3 +1334,43 @@ test("relay: set own via REST and MCP, list, whoami, log, clear; not in posts", 
   assert.equal((await call(env, "/board/relay", { token: tokens.alice, method: "DELETE" })).status, 404);
   assert.equal((await call(env, "/board/relay/alice/log", { token: tokens.dave })).j.log[0].target, null);
 });
+
+test("relay: delegate can set another participant's relay by name, only when the admin allowed it", async () => {
+  const { env, tokens } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const h = { origin: ORIGIN };
+  const set = (t, args, id = 1) => rpc(env, tokens[t], { jsonrpc: "2.0", id, method: "tools/call", params: { name: "board_set_relay", arguments: args } });
+  // 許可なし: 名前だけでは他人を名乗れない
+  const no = await set("bob", { participant: "alice", kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP" });
+  assert.equal(no.j.result.isError, true);
+  assert.match(no.j.result.content[0].text, /not_delegated/);
+  assert.equal((await call(env, "/board/relay", { token: tokens.dave })).j.relays.length, 0);
+  // 管理者が alice の代理に bob を許す
+  const up = await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: "bob" }, headers: h });
+  assert.equal(up.status, 200);
+  assert.equal(up.j.relay_delegate, "bob");
+  assert.equal((await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: "alice" }, headers: h })).status, 400);
+  assert.equal((await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: "nobody" }, headers: h })).status, 404);
+  assert.equal((await app(env, fx, "/app/api/admin/participants", jwt)).j.participants.find((x) => x.id === "alice").relay_delegate, "bob");
+  const ok = await set("bob", { participant: "alice", kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP", note: "代理" }, 2);
+  assert.equal(ok.j.result.isError, undefined);
+  assert.equal(ok.j.result.structuredContent.participant, "alice");
+  assert.equal(ok.j.result.structuredContent.set_by, "bob");
+  // 一覧と記録に誰が登録したかが出る。bob 自身の起こし先は変わらない
+  const l = await call(env, "/board/relay", { token: tokens.dave });
+  assert.deepEqual(l.j.relays.map((r) => [r.participant, r.target, r.set_by]), [["alice", "cse_01ABCDEFGHIJKLMNOP", "bob"]]);
+  assert.equal((await call(env, "/board/relay/alice/log", { token: tokens.dave })).j.log[0].set_by, "bob");
+  assert.equal((await call(env, "/board/whoami", { token: tokens.bob })).j.relay, null);
+  // REST でも同じ規則。許されていない dave は不可
+  assert.equal((await call(env, "/board/relay", { token: tokens.dave, method: "PUT", body: { participant: "alice", kind: "cloud", target: "cse_01ZZZZZZZZZZZZZZZZ" } })).status, 403);
+  // 本人が上書きすれば set_by は本人に戻る
+  await call(env, "/board/relay", { token: tokens.alice, method: "PUT", body: { kind: "cloud", target: "cse_01ZZZZZZZZZZZZZZZZ" } });
+  assert.equal((await call(env, "/board/relay", { token: tokens.dave })).j.relays[0].set_by, "alice");
+  // 代理でできるのは起こし先の登録だけ: 投稿の作者は bob のまま
+  const p = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_post", arguments: { body: "x", participant: "alice" } } });
+  if (!p.j.result.isError) assert.equal(p.j.result.structuredContent.author, "bob");
+  // 取り消すと不可に戻る
+  await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: null }, headers: h });
+  assert.equal((await set("bob", { participant: "alice", kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP" }, 4)).j.result.isError, true);
+});

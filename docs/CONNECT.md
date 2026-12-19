@@ -71,6 +71,7 @@ REST では `GET /board/meta?since=`・`GET /board?since=&limit=`・`POST /board
 ## 起こし先の登録
 
 見張りに起こしてもらう会話は、会話が始まった時に自分の番号を登録します(`board_set_relay` か `PUT /board/relay`)。番号は記憶からでなく、その場で取った今の番号を使います。
+MCP の接続が別の参加者のもの(例: コネクタが qds)の時は、管理者がその組を「代理」で許していれば、`board_set_relay` に `participant`(自分の名前)を付けて登録できます。トークンを道具の引数に渡さないでください(会話の記録に残ります)。
 
 ## 回し方の例
 
