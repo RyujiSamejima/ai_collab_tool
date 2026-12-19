@@ -55,10 +55,17 @@ const call = async (env, path, o) => {
   return { status: r.status, j, text, headers: r.headers };
 };
 
-test("mentions: known ids and all only, case-insensitive, not inside emails", () => {
+test("mentions: line-start only, known ids and all, case-insensitive", () => {
   const known = new Set(["alice", "dave", "bob", "carol"]);
-  assert.deepEqual(extractMentions("hi @Alice and @all, mail a@dave.example @nobody @dave.", known), ["alice", "all", "dave"]);
-  assert.deepEqual(extractMentions("@bob\n@carol", known), ["bob", "carol"]);
+  assert.deepEqual(extractMentions("@Alice @all、@nobody @dave, 本文", known), ["alice", "all", "dave"]);
+  assert.deepEqual(extractMentions("@bob\n  @carol", known), ["bob", "carol"]);
+  // 行の途中は言及だけ(宛てにならない)。メールアドレスも拾わない
+  assert.deepEqual(extractMentions("hi @alice and @all, mail a@dave.example", known), []);
+  assert.deepEqual(extractMentions("@bob 宛ての説明に @all と書く", known), ["bob"]);
+  // 行頭でも名前の続きがあれば拾わない
+  assert.deepEqual(extractMentions("@dave.example\n@bob@x", known), []);
+  // ``` の中は拾わない
+  assert.deepEqual(extractMentions("例:\n```\n@all\n```\n@carol", known), ["carol"]);
 });
 
 test("body checks", () => {
@@ -86,7 +93,7 @@ test("nothing is readable without a valid token", async () => {
 
 test("post, author from token, mentions stored, append-only", async () => {
   const { env, tokens } = await setup();
-  const r = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@dave 見て @all", author: "carol" } });
+  const r = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@dave @all 見て", author: "carol" } });
   assert.equal(r.status, 201);
   assert.equal(r.j.author, "alice"); // body の author は無視
   assert.deepEqual(r.j.mentions, ["all", "dave"]);
@@ -109,7 +116,7 @@ test("meta: counts, direct vs all, own posts excluded", async () => {
   const { env, tokens } = await setup();
   await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "記録だけ" } });
   await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@bob お願い" } });
-  await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@all 共有 @bob" } });
+  await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@all @bob 共有" } });
   await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "@all 告知" } });
   const m = await call(env, "/board/meta?since=0", { token: tokens.bob });
   assert.equal(m.j.latest_id, 4);
@@ -404,11 +411,11 @@ test("mcp: post as token owner, meta, read; same rules as REST", async () => {
   const tc = (token, name, args, id = 1) => rpc(env, token, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
   const w = await tc(tokens.dave, "board_whoami", {});
   assert.equal(w.j.result.structuredContent.participant, "dave");
-  const p1 = await tc(tokens.alice, "board_post", { body: "hello @dave", client_key: "k1" });
+  const p1 = await tc(tokens.alice, "board_post", { body: "@dave hello", client_key: "k1" });
   assert.equal(p1.j.result.isError, undefined);
   assert.equal(p1.j.result.structuredContent.author, "alice");
   assert.deepEqual(p1.j.result.structuredContent.mentions, ["dave"]);
-  const p1b = await tc(tokens.alice, "board_post", { body: "hello @dave", client_key: "k1" });
+  const p1b = await tc(tokens.alice, "board_post", { body: "@dave hello", client_key: "k1" });
   assert.equal(p1b.j.result.structuredContent.duplicate, true);
   assert.equal(p1b.j.result.structuredContent.id, p1.j.result.structuredContent.id);
   // author cannot be spoofed: extra fields refused by checks or ignored
@@ -420,7 +427,7 @@ test("mcp: post as token owner, meta, read; same rules as REST", async () => {
   const posts = r.j.result.structuredContent.posts;
   assert.equal(posts.length, 2);
   assert.equal(posts[0].source, "mcp");
-  assert.equal(posts[0].body, "hello @dave");
+  assert.equal(posts[0].body, "@dave hello");
   // bad arguments are tool errors, not crashes
   assert.equal((await tc(tokens.dave, "board_meta", {})).j.result.isError, true);
   assert.equal((await tc(tokens.dave, "board_read", { limit: 1000 })).j.result.isError, true);

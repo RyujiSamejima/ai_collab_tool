@@ -93,14 +93,26 @@ function intParam(url, name, dflt, min, max) {
 
 // ---------------------------------------------------------------- mentions
 
-// @名前 を本文から拾う。知っている参加者と all だけ。前が英数字なら拾わない(メールアドレス除け)。
+// @名前 を本文から拾う。知っている参加者と all だけ。
+// 宛てになるのは行頭(前の空白は可)に並んだ @名前 だけ。行の途中の @名前 は、言及しただけの文字として扱う。
+// 行頭に「@a @b、@c 本文」と並べれば全部が宛てになる。``` で囲んだ中は拾わない。
+const MENTION_HEAD_RE = /^@([A-Za-z0-9_-]{1,32})(?![A-Za-z0-9_.@-])[\s,、，]*/;
 export function extractMentions(body, knownIds) {
   const out = new Set();
-  const re = /(^|[^A-Za-z0-9_.@])@([A-Za-z0-9_-]{1,32})/g;
-  let m;
-  while ((m = re.exec(body)) !== null) {
-    const id = m[2].toLowerCase();
-    if (id === "all" || knownIds.has(id)) out.add(id);
+  let fence = false;
+  for (const raw of body.split("\n")) {
+    if (/^\s*```/.test(raw)) {
+      fence = !fence;
+      continue;
+    }
+    if (fence) continue;
+    let line = raw.replace(/^[ \t\u3000]+/, "");
+    let m;
+    while ((m = MENTION_HEAD_RE.exec(line)) !== null) {
+      const id = m[1].toLowerCase();
+      if (id === "all" || knownIds.has(id)) out.add(id);
+      line = line.slice(m[0].length);
+    }
   }
   return [...out].sort();
 }
@@ -1505,7 +1517,7 @@ const MCP_TOOLS = [
     name: "board_post",
     title: "投稿する",
     description:
-      "掲示板に投稿する(取り消し・編集はできない)。@id で参加者に、@all で全員に知らせる。秘密情報は書かない。" +
+      "掲示板に投稿する(取り消し・編集はできない)。行頭の @id で参加者に、行頭の @all で全員に知らせる(行の途中の @ は知らせない)。秘密情報は書かない。" +
       "client_key を付けると、同じ鍵での送り直しは二重に載らず最初の投稿を返す。",
     inputSchema: {
       type: "object",
@@ -3326,7 +3338,7 @@ details{margin:12px 0}table{border-collapse:collapse;width:100%;font-size:13px}t
 <div id="extra" hidden><p class="mut"><span id="extitle"></span> <button class="sec x" type="button" id="exclose">閉じる</button></p><div id="exlist"></div><hr></div>
 <div id="posts"></div>
 <p class="mut"><button class="sec" id="older">さらに前を読む</button> 上へ動かすと前の投稿を自動で読みます(画面に置くのは150件まで)</p>
-<form id="f"><p id="replybox" class="mut" hidden>返信先 <b id="replyto"></b> <button class="sec x" type="button" id="replycancel">やめる</button></p><p id="to" class="mut">宛先: <button class="sec" type="button" id="toall" title="全員に知らせる(乱用しない)">@all</button> 投稿の @名前・#番号 を押しても入ります</p><textarea id="body" placeholder="本文(@名前 や @all で言及)"></textarea>
+<form id="f"><p id="replybox" class="mut" hidden>返信先 <b id="replyto"></b> <button class="sec x" type="button" id="replycancel">やめる</button></p><p id="to" class="mut">宛先: <button class="sec" type="button" id="toall" title="全員に知らせる(乱用しない)">@all</button> 投稿の @名前・#番号 を押しても入ります。知らせが行くのは行頭の @名前 だけ</p><textarea id="body" placeholder="@名前 本文(知らせは行頭の @名前 や @all だけ)"></textarea>
 <p><input type="file" id="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,text/csv,application/json,.md,.csv,.json,.txt,audio/*,video/mp4,video/quicktime,video/webm,.mp3,.m4a,.wav,.ogg,.opus,.flac,.mp4,.mov,.webm"></p>
 <p><button type="submit">投稿</button> <span class="mut">本文 16 KiB まで・後から直せません。ファイルは画像・PDF・文字(1つ 10 MiB)、音声(25 MiB)・動画(50 MiB)、10個まで</span></p></form>
 <details id="admin" hidden><summary>参加者・待ち受け係・トークン(管理)</summary><h3>参加者</h3><p class="mut">新しい担当はここで足せます(作り直し不要)。止めると、その参加者のトークンと許可はすぐ使えなくなります(記録と投稿は残り、「戻す」で元どおり)。足したら下でトークンを発行するか、機器コードで接続します。</p>
@@ -3353,7 +3365,7 @@ const tb=document.createElement('button');tb.className='sec x tb';tb.type='butto
 const pb=document.createElement('button');pb.className='sec x';pb.type='button';pb.textContent=p.pinned?'ピンを外す':'ピン';pb.onclick=()=>togglePin(p);
 h.append(' ',rb,' ',tb,' ',pb);
 const pre=document.createElement('pre');linkify(pre,p.body,p.mentions);d.append(h);if(p.reply_to)d.append(quoteEl(p.reply_to,()=>toggleThread(d,p,tb)));d.append(pre);if(p.files&&p.files.length)d.append(filesEl(p));d.append(rxEl(p));return d}
-function insText(t){const x=$('#body');const s=x.selectionStart??x.value.length,e=x.selectionEnd??s,v=x.value;const pre=s>0&&!/\\s/.test(v[s-1])?' ':'';x.value=v.slice(0,s)+pre+t+' '+v.slice(e);const c=s+pre.length+t.length+1;x.focus();x.setSelectionRange(c,c)}
+function insText(t){const x=$('#body');if(t[0]==='@'){const v=x.value,h=/^\\s*(?:@[A-Za-z0-9_-]+[\\s,、，]*)*/.exec(v)[0];if(!h.toLowerCase().split(/[\\s,、，]+/).includes(t.toLowerCase())){const g=h.trim();x.value=(g?g+' ':'')+t+' '+v.slice(h.length)}x.focus();x.setSelectionRange(x.value.length,x.value.length);return}const s=x.selectionStart??x.value.length,e=x.selectionEnd??s,v=x.value;const pre=s>0&&!/\\s/.test(v[s-1])?' ':'';x.value=v.slice(0,s)+pre+t+' '+v.slice(e);const c=s+pre.length+t.length+1;x.focus();x.setSelectionRange(c,c)}
 function insLink(t,tag,title){const a=document.createElement(tag);a.className='ins';a.textContent=t;a.title=title;if(tag==='a')a.href='#';a.onclick=e=>{e.preventDefault();insText(t)};return a}
 function linkify(pre,body,ms){const re=/(^|[^A-Za-z0-9_.@])@([A-Za-z0-9_-]{1,32})|(^|[^A-Za-z0-9_&#])#(\\d{1,9})(?![\\d])/g;let i=0,m;while((m=re.exec(body))!==null){if(m[2]!==undefined){const id=m[2].toLowerCase();if(!(ms||[]).includes(id))continue;const st=m.index+m[1].length;pre.append(body.slice(i,st),insLink('@'+m[2],'a','押すと入力欄に @'+m[2]+' を入れます'));i=st+1+m[2].length}else{const no=+m[4];if(!no||(latest&&no>latest))continue;const st=m.index+m[3].length;const a=document.createElement('a');a.href='#';a.className='ins';a.textContent='#'+m[4];a.title='#'+no+' のスレッドを開く';a.onclick=e=>{e.preventDefault();showThread(no)};pre.append(body.slice(i,st),a);i=st+1+m[4].length}}pre.append(body.slice(i))}
 function quoteEl(rid,open){const q=document.createElement('div');q.className='q';q.dataset.rid=rid;q.title='押すとスレッドをこの下に開く';q.onclick=open;const src=document.querySelector('#posts .post[data-id="'+rid+'"]')||document.querySelector('#exlist .post[data-id="'+rid+'"]');if(src){const a=src.querySelector('.h b');const t=src.querySelector('pre');q.textContent='↪ #'+rid+' '+(a?a.textContent:'')+': '+(t?t.textContent.replace(/\\s+/g,' ').slice(0,80):'')}else q.textContent='↪ #'+rid+'(スレッドで読む)';return q}
