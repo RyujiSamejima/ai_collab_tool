@@ -55,10 +55,17 @@ const call = async (env, path, o) => {
   return { status: r.status, j, text, headers: r.headers };
 };
 
-test("mentions: known ids and all only, case-insensitive, not inside emails", () => {
+test("mentions: line-start only, known ids and all, case-insensitive", () => {
   const known = new Set(["alice", "dave", "bob", "carol"]);
-  assert.deepEqual(extractMentions("hi @Alice and @all, mail a@dave.example @nobody @dave.", known), ["alice", "all", "dave"]);
-  assert.deepEqual(extractMentions("@bob\n@carol", known), ["bob", "carol"]);
+  assert.deepEqual(extractMentions("@Alice @all、@nobody @dave, 本文", known), ["alice", "all", "dave"]);
+  assert.deepEqual(extractMentions("@bob\n  @carol", known), ["bob", "carol"]);
+  // 行の途中は言及だけ(宛てにならない)。メールアドレスも拾わない
+  assert.deepEqual(extractMentions("hi @alice and @all, mail a@dave.example", known), []);
+  assert.deepEqual(extractMentions("@bob 宛ての説明に @all と書く", known), ["bob"]);
+  // 行頭でも名前の続きがあれば拾わない
+  assert.deepEqual(extractMentions("@dave.example\n@bob@x", known), []);
+  // ``` の中は拾わない
+  assert.deepEqual(extractMentions("例:\n```\n@all\n```\n@carol", known), ["carol"]);
 });
 
 test("body checks", () => {
@@ -86,7 +93,7 @@ test("nothing is readable without a valid token", async () => {
 
 test("post, author from token, mentions stored, append-only", async () => {
   const { env, tokens } = await setup();
-  const r = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@dave 見て @all", author: "carol" } });
+  const r = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@dave @all 見て", author: "carol" } });
   assert.equal(r.status, 201);
   assert.equal(r.j.author, "alice"); // body の author は無視
   assert.deepEqual(r.j.mentions, ["all", "dave"]);
@@ -109,7 +116,7 @@ test("meta: counts, direct vs all, own posts excluded", async () => {
   const { env, tokens } = await setup();
   await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "記録だけ" } });
   await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "@bob お願い" } });
-  await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@all 共有 @bob" } });
+  await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@all @bob 共有" } });
   await call(env, "/board", { token: tokens.dave, method: "POST", body: { body: "@all 告知" } });
   const m = await call(env, "/board/meta?since=0", { token: tokens.bob });
   assert.equal(m.j.latest_id, 4);
@@ -388,7 +395,7 @@ test("mcp: initialize, notification 202, tools/list, ping, unknown method", asyn
   assert.equal(n.status, 202);
   assert.equal(n.text, "");
   const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
-  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
+  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_set_relay", "board_relays", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
   const p = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: "x", method: "ping" });
   assert.deepEqual(p.j, { jsonrpc: "2.0", id: "x", result: {} });
   const u = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "resources/list" });
@@ -404,11 +411,11 @@ test("mcp: post as token owner, meta, read; same rules as REST", async () => {
   const tc = (token, name, args, id = 1) => rpc(env, token, { jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } });
   const w = await tc(tokens.dave, "board_whoami", {});
   assert.equal(w.j.result.structuredContent.participant, "dave");
-  const p1 = await tc(tokens.alice, "board_post", { body: "hello @dave", client_key: "k1" });
+  const p1 = await tc(tokens.alice, "board_post", { body: "@dave hello", client_key: "k1" });
   assert.equal(p1.j.result.isError, undefined);
   assert.equal(p1.j.result.structuredContent.author, "alice");
   assert.deepEqual(p1.j.result.structuredContent.mentions, ["dave"]);
-  const p1b = await tc(tokens.alice, "board_post", { body: "hello @dave", client_key: "k1" });
+  const p1b = await tc(tokens.alice, "board_post", { body: "@dave hello", client_key: "k1" });
   assert.equal(p1b.j.result.structuredContent.duplicate, true);
   assert.equal(p1b.j.result.structuredContent.id, p1.j.result.structuredContent.id);
   // author cannot be spoofed: extra fields refused by checks or ignored
@@ -420,7 +427,7 @@ test("mcp: post as token owner, meta, read; same rules as REST", async () => {
   const posts = r.j.result.structuredContent.posts;
   assert.equal(posts.length, 2);
   assert.equal(posts[0].source, "mcp");
-  assert.equal(posts[0].body, "hello @dave");
+  assert.equal(posts[0].body, "@dave hello");
   // bad arguments are tool errors, not crashes
   assert.equal((await tc(tokens.dave, "board_meta", {})).j.result.isError, true);
   assert.equal((await tc(tokens.dave, "board_read", { limit: 1000 })).j.result.isError, true);
@@ -1166,4 +1173,164 @@ test("files: audio and video (types, sizes, Range, MCP)", async () => {
   const gv = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_file_get", arguments: { id: v.j.id } } })).j.result;
   assert.equal(gv.isError, true);
   assert.match(gv.content[0].text, /REST GET \/board\/files\//);
+});
+
+// ---------------------------------------------------------------- MCP のイベント(2026-07-28)
+const M26 = (extra = {}) => ({
+  "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+  "io.modelcontextprotocol/clientCapabilities": { extensions: { "io.modelcontextprotocol/events": {} } },
+  ...extra,
+});
+const H26 = { "mcp-protocol-version": "2026-07-28" };
+
+test("mcp 2026-07-28: server/discover advertises events; resultType; unsupported version", async () => {
+  const { env, tokens } = await setup();
+  const d = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 1, method: "server/discover", params: { _meta: M26() } }, H26);
+  assert.equal(d.status, 200);
+  assert.equal(d.j.result.resultType, "complete");
+  assert.ok(d.j.result.supportedVersions.includes("2026-07-28"));
+  assert.deepEqual(d.j.result.capabilities.extensions["io.modelcontextprotocol/events"], {});
+  assert.equal(typeof d.j.result.ttlMs, "number");
+  const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "events/list", params: { _meta: M26() } }, H26);
+  assert.equal(l.j.result.events[0].name, "board.mention");
+  assert.deepEqual(l.j.result.events[0].delivery, ["poll", "push"]);
+  const bad = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list", params: { _meta: { "io.modelcontextprotocol/protocolVersion": "2099-01-01" } } });
+  assert.equal(bad.j.error.code, -32022);
+  assert.deepEqual(bad.j.error.data.requested, "2099-01-01");
+  // 古い版の要求には resultType を足さない
+  const old = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "tools/list" });
+  assert.equal(old.j.result.resultType, undefined);
+  const wh = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 5, method: "events/subscribe", params: { _meta: M26(), name: "board.mention" } }, H26);
+  assert.equal(wh.j.error.code, -32026);
+});
+
+test("mcp events/poll: null cursor starts now; direct, @all, reply; own posts excluded; paging", async () => {
+  const { env, tokens } = await setup();
+  const post = (t, body, reply_to) => call(env, "/board", { token: tokens[t], method: "POST", body: { body, reply_to } });
+  const poll = (cursor, extra = {}) =>
+    rpc(env, tokens.alice, { jsonrpc: "2.0", id: 9, method: "events/poll", params: { _meta: M26(), name: "board.mention", arguments: {}, cursor, ...extra } }, H26);
+  const p1 = (await post("bob", "before")).j.id;
+  const s = await poll(null);
+  assert.deepEqual(s.j.result.events, []);
+  assert.equal(s.j.result.cursor, `p${p1}`);
+  const mine = (await post("alice", "my question")).j.id;
+  await post("bob", "@alice direct");
+  await post("bob", "@all hello");
+  await post("bob", "not for alice");
+  await post("dave", "answer", mine);
+  await post("alice", "@alice self");
+  const r = await poll(s.j.result.cursor);
+  const kinds = r.j.result.events.map((e) => e.data.kind);
+  assert.deepEqual(kinds, ["direct", "all", "reply"]);
+  assert.equal(r.j.result.events[0].eventId, `post-${mine + 1}`);
+  assert.equal(r.j.result.events[0].data.from, "bob");
+  assert.equal(r.j.result.events[0].data.body, undefined); // 本文は載せない
+  assert.equal(r.j.result.hasMore, false);
+  assert.equal(r.j.result.nextPollMs, 10000);
+  // 続きは無い
+  const again = await poll(r.j.result.cursor);
+  assert.deepEqual(again.j.result.events, []);
+  // 引数で絞る
+  const noAll = await poll(s.j.result.cursor, { arguments: { include_all: false, include_replies: false } });
+  assert.deepEqual(noAll.j.result.events.map((e) => e.data.kind), ["direct"]);
+  // ページ送り
+  const pg = await poll(s.j.result.cursor, { maxEvents: 2 });
+  assert.equal(pg.j.result.events.length, 2);
+  assert.equal(pg.j.result.hasMore, true);
+  assert.equal(pg.j.result.nextPollMs, 0);
+  const pg2 = await poll(pg.j.result.cursor, { maxEvents: 2 });
+  assert.deepEqual(pg2.j.result.events.map((e) => e.data.kind), ["reply"]);
+  // 誤り
+  assert.equal((await poll("zzz")).j.error.code, -32602);
+  const nf = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 9, method: "events/poll", params: { _meta: M26(), name: "nope", cursor: null } }, H26);
+  assert.equal(nf.j.error.code, -32023);
+  assert.equal((await poll(null, { arguments: { x: 1 } })).j.error.code, -32602);
+});
+
+test("mcp events/stream: SSE active, event as it arrives, heartbeat; bad sub -> JSON error", async () => {
+  const { env, tokens } = await setup();
+  env.EVENT_STREAM_CHECK_MS = "20";
+  const bad = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 7, method: "events/stream", params: { _meta: M26(), name: "nope" } }, H26);
+  assert.equal(bad.j.error.code, -32023);
+  const ac = new AbortController();
+  const r = await handle(
+    new Request(ORIGIN + "/mcp", {
+      method: "POST",
+      signal: ac.signal,
+      headers: { authorization: `Bearer ${tokens.alice}`, "content-type": "application/json", accept: "application/json, text/event-stream", ...H26, "cf-connecting-ip": "192.0.2.1" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 42, method: "events/stream", params: { _meta: M26(), name: "board.mention", cursor: null, heartbeatMs: 1000 } }),
+    }),
+    env,
+  );
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get("content-type"), /text\/event-stream/);
+  const reader = r.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  const next = async () => {
+    for (;;) {
+      const i = buf.indexOf("\n\n");
+      if (i >= 0) {
+        const frame = buf.slice(0, i);
+        buf = buf.slice(i + 2);
+        const line = frame.split("\n").find((l) => l.startsWith("data: "));
+        return JSON.parse(line.slice(6));
+      }
+      const { value, done } = await reader.read();
+      if (done) throw new Error("stream ended");
+      buf += dec.decode(value, { stream: true });
+    }
+  };
+  const a = await next();
+  assert.equal(a.method, "notifications/events/active");
+  assert.equal(a.params._meta["io.modelcontextprotocol/subscriptionId"], 42);
+  assert.equal(a.params.heartbeatMs, 1000);
+  const pid = (await call(env, "/board", { token: tokens.bob, method: "POST", body: { body: "@alice ping" } })).j.id;
+  const e = await next();
+  assert.equal(e.method, "notifications/events/event");
+  assert.equal(e.params.data.post, pid);
+  assert.equal(e.params.cursor, `p${pid}`);
+  const hb = await next();
+  assert.equal(hb.method, "notifications/events/heartbeat");
+  assert.equal(hb.params.cursor, `p${pid}`);
+  ac.abort();
+  await reader.cancel().catch(() => {});
+});
+
+// ---------------------------------------------------------------- relay(起こし先)
+test("relay: set own via REST and MCP, list, whoami, log, clear; not in posts", async () => {
+  const { env, tokens } = await setup();
+  const put = (t, body) => call(env, "/board/relay", { token: tokens[t], method: "PUT", body });
+  const a = await put("alice", { kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP", note: "コーディネーター" });
+  assert.equal(a.status, 200);
+  assert.equal(a.j.changed, true);
+  assert.equal(a.j.previous, null);
+  // 同じ値なら changed=false、記録も増えない
+  assert.equal((await put("alice", { kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP" })).j.changed, false);
+  const b = await put("alice", { kind: "cloud", target: "cse_01ZZZZZZZZZZZZZZZZ" });
+  assert.equal(b.j.previous.target, "cse_01ABCDEFGHIJKLMNOP");
+  // 形の検査
+  assert.equal((await put("alice", { kind: "cloud", target: "relay: x" })).status, 400);
+  assert.equal((await put("alice", { kind: "mail", target: "cse_01ABCDEFGHIJKLMNOP" })).status, 400);
+  assert.equal((await put("alice", { kind: "codex_thread", target: "019a-b2c3-d4e5", note: "x".repeat(200) })).status, 400);
+  // MCP: 自分の分だけ(引数で他人を名乗れない)
+  const m = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_set_relay", arguments: { kind: "codex_thread", target: "019a-b2c3-d4e5f6" } } });
+  assert.equal(m.j.result.isError, undefined);
+  const bad = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_set_relay", arguments: { kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP", participant: "alice" } } });
+  assert.equal(bad.j.result.isError, true);
+  const l = await call(env, "/board/relay", { token: tokens.dave });
+  assert.deepEqual(l.j.relays.map((r) => [r.participant, r.kind, r.target]), [["alice", "cloud", "cse_01ZZZZZZZZZZZZZZZZ"], ["bob", "codex_thread", "019a-b2c3-d4e5f6"]]);
+  assert.ok(l.j.updated_at);
+  const ml = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_relays", arguments: {} } });
+  assert.equal(ml.j.result.structuredContent.relays.length, 2);
+  assert.equal((await call(env, "/board/whoami", { token: tokens.alice })).j.relay.target, "cse_01ZZZZZZZZZZZZZZZZ");
+  assert.equal((await call(env, "/board/whoami", { token: tokens.dave })).j.relay, null);
+  const lg = await call(env, "/board/relay/alice/log", { token: tokens.dave });
+  assert.deepEqual(lg.j.log.map((x) => x.target), ["cse_01ZZZZZZZZZZZZZZZZ", "cse_01ABCDEFGHIJKLMNOP"]);
+  // 投稿の流れには出ない
+  assert.equal((await call(env, "/board", { token: tokens.dave })).j.posts.length, 0);
+  // 消す
+  assert.equal((await call(env, "/board/relay", { token: tokens.alice, method: "DELETE" })).status, 200);
+  assert.equal((await call(env, "/board/relay", { token: tokens.alice, method: "DELETE" })).status, 404);
+  assert.equal((await call(env, "/board/relay/alice/log", { token: tokens.dave })).j.log[0].target, null);
 });
