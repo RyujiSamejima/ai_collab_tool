@@ -123,7 +123,7 @@ test("meta: counts, direct vs all, own posts excluded", async () => {
   assert.equal(m.j.new_count, 4);
   assert.deepEqual(m.j.mentions.map((x) => [x.id, x.author, x.kind]), [[2, "alice", "direct"], [4, "dave", "all"]]);
   const m2 = await call(env, "/board/meta?since=4", { token: tokens.bob });
-  assert.deepEqual(m2.j, { latest_id: 4, new_count: 0, mentions: [], mentions_truncated: false });
+  assert.deepEqual(m2.j, { latest_id: 4, new_count: 0, mentions: [], mentions_truncated: false, ack_pending: [] });
   const m3 = await call(env, "/board/meta?since=2", { token: tokens.carol });
   assert.deepEqual(m3.j.mentions.map((x) => x.id), [3, 4]);
   // meta は本文を含まない
@@ -1333,4 +1333,78 @@ test("relay: set own via REST and MCP, list, whoami, log, clear; not in posts", 
   assert.equal((await call(env, "/board/relay", { token: tokens.alice, method: "DELETE" })).status, 200);
   assert.equal((await call(env, "/board/relay", { token: tokens.alice, method: "DELETE" })).status, 404);
   assert.equal((await call(env, "/board/relay/alice/log", { token: tokens.dave })).j.log[0].target, null);
+});
+
+test("relay: delegate can set another participant's relay by name, only when the admin allowed it", async () => {
+  const { env, tokens } = await setup();
+  const fx = await accessFixture();
+  const jwt = await fx.sign(fx.good);
+  const h = { origin: ORIGIN };
+  const set = (t, args, id = 1) => rpc(env, tokens[t], { jsonrpc: "2.0", id, method: "tools/call", params: { name: "board_set_relay", arguments: args } });
+  // 許可なし: 名前だけでは他人を名乗れない
+  const no = await set("bob", { participant: "alice", kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP" });
+  assert.equal(no.j.result.isError, true);
+  assert.match(no.j.result.content[0].text, /not_delegated/);
+  assert.equal((await call(env, "/board/relay", { token: tokens.dave })).j.relays.length, 0);
+  // 管理者が alice の代理に bob を許す
+  const up = await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: "bob" }, headers: h });
+  assert.equal(up.status, 200);
+  assert.equal(up.j.relay_delegate, "bob");
+  assert.equal((await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: "alice" }, headers: h })).status, 400);
+  assert.equal((await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: "nobody" }, headers: h })).status, 404);
+  assert.equal((await app(env, fx, "/app/api/admin/participants", jwt)).j.participants.find((x) => x.id === "alice").relay_delegate, "bob");
+  const ok = await set("bob", { participant: "alice", kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP", note: "代理" }, 2);
+  assert.equal(ok.j.result.isError, undefined);
+  assert.equal(ok.j.result.structuredContent.participant, "alice");
+  assert.equal(ok.j.result.structuredContent.set_by, "bob");
+  // 一覧と記録に誰が登録したかが出る。bob 自身の起こし先は変わらない
+  const l = await call(env, "/board/relay", { token: tokens.dave });
+  assert.deepEqual(l.j.relays.map((r) => [r.participant, r.target, r.set_by]), [["alice", "cse_01ABCDEFGHIJKLMNOP", "bob"]]);
+  assert.equal((await call(env, "/board/relay/alice/log", { token: tokens.dave })).j.log[0].set_by, "bob");
+  assert.equal((await call(env, "/board/whoami", { token: tokens.bob })).j.relay, null);
+  // REST でも同じ規則。許されていない dave は不可
+  assert.equal((await call(env, "/board/relay", { token: tokens.dave, method: "PUT", body: { participant: "alice", kind: "cloud", target: "cse_01ZZZZZZZZZZZZZZZZ" } })).status, 403);
+  // 本人が上書きすれば set_by は本人に戻る
+  await call(env, "/board/relay", { token: tokens.alice, method: "PUT", body: { kind: "cloud", target: "cse_01ZZZZZZZZZZZZZZZZ" } });
+  assert.equal((await call(env, "/board/relay", { token: tokens.dave })).j.relays[0].set_by, "alice");
+  // 代理でできるのは起こし先の登録だけ: 投稿の作者は bob のまま
+  const p = await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "board_post", arguments: { body: "x", participant: "alice" } } });
+  if (!p.j.result.isError) assert.equal(p.j.result.structuredContent.author, "bob");
+  // 取り消すと不可に戻る
+  await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: null }, headers: h });
+  assert.equal((await set("bob", { participant: "alice", kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP" }, 4)).j.result.isError, true);
+});
+
+// ---------------------------------------------------------------- 重要な投稿の確認待ち
+test("important: ack pending/done by reaction or reply, meta ack_pending regardless of since", async () => {
+  const { env, tokens } = await setup();
+  const post = (t, body) => call(env, "/board", { token: tokens[t], method: "POST", body });
+  // 宛先のない投稿には付けられない・型の検査
+  assert.equal((await post("alice", { body: "宛先なし", important: true })).status, 400);
+  assert.equal((await post("alice", { body: "@bob x", important: "yes" })).status, 400);
+  const a = await post("alice", { body: "@all 大事なお知らせ", important: true });
+  assert.equal(a.status, 201);
+  assert.equal(a.j.important, true);
+  const b = await post("alice", { body: "@bob 普通の連絡" });
+  const read1 = await call(env, "/board", { token: tokens.dave });
+  const pa = read1.j.posts.find((x) => x.id === a.j.id);
+  assert.equal(pa.important, true);
+  assert.deepEqual(pa.ack, { pending: ["bob", "carol", "dave"], done: [] });
+  assert.equal(read1.j.posts.find((x) => x.id === b.j.id).ack, undefined);
+  // meta: since が最新でも ack_pending は載る。投稿者には載らない
+  const latest = read1.j.latest_id;
+  const m1 = await call(env, `/board/meta?since=${latest}`, { token: tokens.bob });
+  assert.deepEqual(m1.j.ack_pending.map((x) => x.id), [a.j.id]);
+  assert.deepEqual((await call(env, `/board/meta?since=0`, { token: tokens.alice })).j.ack_pending, []);
+  // bob はリアクション、dave は返信で確認
+  assert.equal((await call(env, "/board/reactions", { token: tokens.bob, method: "POST", body: { post_id: a.j.id, emoji: "👀" } })).status, 201);
+  await post("dave", { body: "了解です", reply_to: a.j.id });
+  assert.deepEqual((await call(env, `/board/meta?since=${latest}`, { token: tokens.bob })).j.ack_pending, []);
+  const th = await call(env, `/board/thread/${a.j.id}`, { token: tokens.dave });
+  assert.deepEqual(th.j.posts[0].ack, { pending: ["carol"], done: ["bob", "dave"] });
+  // MCP からも付けられる
+  const r = await rpc(env, tokens.carol, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_post", arguments: { body: "@alice 見てください", important: true } } });
+  assert.equal(r.j.result.isError, undefined);
+  const mm = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_meta", arguments: { since: 0 } } });
+  assert.equal(JSON.parse(mm.j.result.content[0].text).ack_pending.length, 1);
 });

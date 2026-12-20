@@ -273,12 +273,13 @@ async function rateLimit(binding, key) {
 
 // ---------------------------------------------------------------- board operations
 
-const POST_COLS = "id, author, created_at, body, mentions, source, reply_to";
+const POST_COLS = "id, author, created_at, body, mentions, source, reply_to, important";
 
 function shapePost(r) {
   const p = { id: r.id, author: r.author, created_at: r.created_at, body: r.body, mentions: JSON.parse(r.mentions) };
   if (r.source) p.source = r.source;
   if (r.reply_to) p.reply_to = r.reply_to;
+  if (r.important) p.important = true;
   return p;
 }
 
@@ -305,6 +306,10 @@ async function createPost(env, author, input) {
   if (input.files !== undefined && input.files !== null && !Array.isArray(input.files)) {
     return err(400, "bad_files", "files must be an array of file ids");
   }
+  if (input.important !== undefined && input.important !== null && typeof input.important !== "boolean") {
+    return err(400, "bad_important", "important must be true or false");
+  }
+  const important = input.important === true ? 1 : 0;
   if (clientKey !== null) {
     // 送り直し: 同じ鍵の投稿が既にあれば、それを返す(二重に載せない)
     const dup = await env.DB.prepare("SELECT id, created_at, mentions FROM posts WHERE author = ? AND client_key = ?")
@@ -328,13 +333,14 @@ async function createPost(env, author, input) {
   if (pf.error) return err(400, "bad_files", pf.error);
   const known = new Set((await participantsById(env)).keys());
   const mentions = extractMentions(body, known);
+  if (important && mentions.length === 0) return err(400, "important_needs_mentions", "重要の印は宛先(行頭の @名前 か @all)のある投稿だけに付けられます");
   const created_at = nowIso();
   let row;
   try {
     row = await env.DB.prepare(
-      "INSERT INTO posts(author, created_at, body, mentions, source, client_key, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      "INSERT INTO posts(author, created_at, body, mentions, source, client_key, reply_to, important) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
     )
-      .bind(author, created_at, body, JSON.stringify(mentions), source, clientKey, replyTo)
+      .bind(author, created_at, body, JSON.stringify(mentions), source, clientKey, replyTo, important)
       .first();
   } catch (e) {
     // 同時の送り直しで一意性に当たった
@@ -353,9 +359,10 @@ async function createPost(env, author, input) {
     }
     files = (await attachFiles(env, [{ id: row.id }]))[0].files;
   }
-  log("post", { id: row.id, author, bytes: enc.encode(body).length, mentions, source, files: pf.ids.length || undefined, reply_to: replyTo || undefined });
+  log("post", { id: row.id, author, bytes: enc.encode(body).length, mentions, source, files: pf.ids.length || undefined, reply_to: replyTo || undefined, important: important || undefined });
   const out = { id: row.id, author, created_at, mentions };
   if (replyTo) out.reply_to = replyTo;
+  if (important) out.important = true;
   if (files) out.files = files;
   return json(out, 201);
 }
@@ -393,7 +400,8 @@ async function meta(env, url, me) {
   const since = intParam(url, "since", 0, 0, Number.MAX_SAFE_INTEGER);
   if (Number.isNaN(since)) return err(400, "bad_since", "since must be a non-negative integer");
   const latest = (await env.DB.prepare("SELECT coalesce(max(id), 0) AS id FROM posts").first()).id;
-  if (latest <= since) return json({ latest_id: latest, new_count: 0, mentions: [], mentions_truncated: false });
+  const ack_pending = await myAckPending(env, me);
+  if (latest <= since) return json({ latest_id: latest, new_count: 0, mentions: [], mentions_truncated: false, ack_pending });
   const [cnt, men] = await env.DB.batch([
     env.DB.prepare("SELECT count(*) AS n FROM posts WHERE id > ?").bind(since),
     env.DB.prepare(
@@ -412,7 +420,69 @@ async function meta(env, url, me) {
   let mentions = [...byId.values()];
   const truncated = mentions.length > META_MENTIONS_MAX || men.results.length > META_MENTIONS_MAX * 2;
   mentions = mentions.slice(0, META_MENTIONS_MAX);
-  return json({ latest_id: latest, new_count: cnt.results[0].n, mentions, mentions_truncated: truncated });
+  return json({ latest_id: latest, new_count: cnt.results[0].n, mentions, mentions_truncated: truncated, ack_pending });
+}
+
+// ---------------------------------------------------------------- 重要な投稿の確認待ち(2026-12-20)
+// 確認 = その投稿にリアクションを付けた、かその投稿へ返信した。宛先は行頭の @名前、@all は投稿者以外の今いる参加者全員。
+const ACK_WINDOW_DAYS = 14;
+const ACK_PENDING_MAX = 20;
+
+async function ackAddressees(env, post, active) {
+  const ms = Array.isArray(post.mentions) ? post.mentions : JSON.parse(post.mentions);
+  const set = new Set();
+  for (const m of ms) {
+    if (m === "all") for (const id of active) set.add(id);
+    else if (active.has(m)) set.add(m);
+  }
+  set.delete(post.author);
+  return set;
+}
+
+async function ackedBy(env, ids) {
+  // 投稿ごとに、リアクションか返信をした参加者
+  const out = new Map(ids.map((id) => [id, new Set()]));
+  if (ids.length === 0) return out;
+  const lo = Math.min(...ids), hi = Math.max(...ids);
+  const [rx, rp] = await env.DB.batch([
+    env.DB.prepare("SELECT DISTINCT post_id AS id, participant AS who FROM reactions WHERE post_id BETWEEN ? AND ?").bind(lo, hi),
+    env.DB.prepare("SELECT DISTINCT reply_to AS id, author AS who FROM posts WHERE reply_to BETWEEN ? AND ?").bind(lo, hi),
+  ]);
+  for (const r of [...rx.results, ...rp.results]) if (out.has(r.id)) out.get(r.id).add(r.who);
+  return out;
+}
+
+async function activeIds(env) {
+  return new Set([...(await participantsById(env)).values()].filter((x) => x.active).map((x) => x.id));
+}
+
+// 投稿の並びのうち重要な物に ack {pending, done} を付ける
+async function attachAcks(env, posts) {
+  const imp = posts.filter((p) => p.important);
+  if (imp.length === 0) return;
+  const active = await activeIds(env);
+  const by = await ackedBy(env, imp.map((p) => p.id));
+  for (const p of imp) {
+    const to = await ackAddressees(env, p, active);
+    const got = by.get(p.id);
+    const done = [...to].filter((x) => got.has(x)).sort();
+    const pending = [...to].filter((x) => !got.has(x)).sort();
+    p.ack = { pending, done };
+  }
+}
+
+// 自分宛ての重要な投稿で、まだ確認していない物(新しい順に最大 ACK_PENDING_MAX)
+async function myAckPending(env, me) {
+  const from = new Date(Date.now() - ACK_WINDOW_DAYS * 86400_000).toISOString();
+  const { results } = await env.DB.prepare(
+    `SELECT DISTINCT p.id, p.author, p.created_at
+       FROM posts p JOIN mentions m ON m.post_id = p.id
+      WHERE p.important = 1 AND p.created_at >= ? AND p.author <> ? AND m.target IN (?, 'all')
+        AND NOT EXISTS (SELECT 1 FROM reactions r WHERE r.post_id = p.id AND r.participant = ?)
+        AND NOT EXISTS (SELECT 1 FROM posts q WHERE q.reply_to = p.id AND q.author = ?)
+      ORDER BY p.id DESC LIMIT ?`,
+  ).bind(from, me, me, me, me, ACK_PENDING_MAX).all();
+  return results.map((r) => ({ id: r.id, author: r.author, created_at: r.created_at }));
 }
 
 // 全件を NDJSON で(1000件ずつ読む)。
@@ -736,6 +806,7 @@ async function attachFiles(env, posts) {
   for (const p of posts) if (pinned.has(p.id)) p.pinned = true;
   const rx = groupReactions(rr.results);
   for (const p of posts) if (rx.has(p.id)) p.reactions = rx.get(p.id);
+  await attachAcks(env, posts);
   const results = fr.results;
   if (results.length === 0) return posts;
   const by = new Map();
@@ -972,7 +1043,7 @@ const RESERVED_IDS = new Set(["all", "admin", "me", "everyone", "here"]);
 
 async function listParticipants(env) {
   const { results } = await env.DB.prepare(
-    `SELECT p.id, p.display, p.is_admin, p.active, p.created_at,
+    `SELECT p.id, p.display, p.is_admin, p.active, p.created_at, p.relay_delegate,
             (p.access_email IS NOT NULL) AS browser,
             (SELECT COUNT(*) FROM tokens t WHERE t.participant = p.id) AS tokens,
             (SELECT COUNT(*) FROM oauth_grants g WHERE g.participant = p.id AND g.revoked_at IS NULL) AS grants,
@@ -1011,10 +1082,20 @@ async function updateParticipant(env, actor, id, body) {
     if (!a && (id === actor || have.is_admin)) return err(400, "cannot_deactivate", "管理者は止められません");
     sets.push("active = ?"); args.push(a);
   }
-  if (!sets.length) return err(400, "nothing_to_change", "display か active を渡してください");
+  if (body.relay_delegate !== undefined) {
+    let d = body.relay_delegate === null ? "" : String(body.relay_delegate).trim().toLowerCase();
+    if (d) {
+      if (d === id) return err(400, "bad_delegate", "本人は代理にできません");
+      const dp = await env.DB.prepare("SELECT id FROM participants WHERE id = ?").bind(d).first();
+      if (!dp) return err(404, "no_participant", "代理の参加者がいません");
+    }
+    sets.push("relay_delegate = ?"); args.push(d || null);
+  }
+  if (!sets.length) return err(400, "nothing_to_change", "display か active か relay_delegate を渡してください");
   await env.DB.prepare(`UPDATE participants SET ${sets.join(", ")} WHERE id = ?`).bind(...args, id).run();
   log("participant_update", { id, by: actor, fields: sets.map((x) => x.split(" ")[0]) });
-  return json({ id, ...(body.display !== undefined ? { display: args[0] } : {}), ...(body.active !== undefined ? { active: body.active ? 1 : 0 } : {}) });
+  const row = await env.DB.prepare("SELECT id, display, active, relay_delegate FROM participants WHERE id = ?").bind(id).first();
+  return json(row);
 }
 
 // ---------------------------------------------------------------- receivers(待ち受け係)
@@ -1184,15 +1265,26 @@ const RELAY_NOTE_MAX = 120;
 const RELAY_LOG_MAX = 20;
 
 async function listRelays(env) {
-  const { results } = await env.DB.prepare("SELECT participant, kind, target, note, updated_at FROM relays ORDER BY participant").all();
+  const { results } = await env.DB.prepare("SELECT participant, kind, target, note, updated_at, set_by FROM relays ORDER BY participant").all();
   const at = results.reduce((m, r) => (r.updated_at > m ? r.updated_at : m), "");
-  return { relays: results.map((r) => ({ ...r, note: r.note ?? null })), updated_at: at || null };
+  return { relays: results.map((r) => ({ ...r, note: r.note ?? null, set_by: r.set_by ?? r.participant })), updated_at: at || null };
 }
 
 async function setRelay(env, who, input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return err(400, "bad_json", "body must be an object");
   for (const k of Object.keys(input)) {
-    if (k !== "kind" && k !== "target" && k !== "note") return err(400, "bad_field", `知らない欄: ${k.slice(0, 40)}(書き換えられるのは自分の分だけ)`);
+    if (k !== "kind" && k !== "target" && k !== "note" && k !== "participant") return err(400, "bad_field", `知らない欄: ${k.slice(0, 40)}`);
+  }
+  // participant: 代理登録。管理者がその参加者の relay_delegate に自分を入れた時だけ(起こし先の登録だけ)
+  let owner = who.participant;
+  if (input.participant !== undefined && input.participant !== null && input.participant !== who.participant) {
+    if (typeof input.participant !== "string" || !ID_RE.test(input.participant)) return err(400, "bad_participant", "participant は参加者の id");
+    const p = await env.DB.prepare("SELECT id, active, relay_delegate FROM participants WHERE id = ?").bind(input.participant).first();
+    if (!p || !p.active) return err(404, "no_participant", "その参加者はいません");
+    if (p.relay_delegate !== who.participant) {
+      return err(403, "not_delegated", `@${p.id} の起こし先を代わりに登録する許可がありません(管理画面の参加者の「代理」で許可できます)`);
+    }
+    owner = p.id;
   }
   const { kind, target } = input;
   if (typeof kind !== "string" || !Object.hasOwn(RELAY_KINDS, kind)) {
@@ -1206,20 +1298,20 @@ async function setRelay(env, who, input) {
     note = input.note;
   }
   const at = nowIso();
-  const before = await env.DB.prepare("SELECT kind, target FROM relays WHERE participant = ?").bind(who.participant).first();
+  const before = await env.DB.prepare("SELECT kind, target FROM relays WHERE participant = ?").bind(owner).first();
   const changed = !before || before.kind !== kind || before.target !== target;
   const stmts = [
     env.DB.prepare(
-      `INSERT INTO relays(participant, kind, target, note, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(participant) DO UPDATE SET kind = excluded.kind, target = excluded.target, note = excluded.note, updated_at = excluded.updated_at`,
-    ).bind(who.participant, kind, target, note, at),
+      `INSERT INTO relays(participant, kind, target, note, updated_at, set_by) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(participant) DO UPDATE SET kind = excluded.kind, target = excluded.target, note = excluded.note, updated_at = excluded.updated_at, set_by = excluded.set_by`,
+    ).bind(owner, kind, target, note, at, who.participant),
   ];
   if (changed) {
-    stmts.push(env.DB.prepare("INSERT INTO relay_log(participant, kind, target, at) VALUES (?, ?, ?, ?)").bind(who.participant, kind, target, at));
+    stmts.push(env.DB.prepare("INSERT INTO relay_log(participant, kind, target, at, set_by) VALUES (?, ?, ?, ?, ?)").bind(owner, kind, target, at, who.participant));
   }
   await env.DB.batch(stmts);
-  log("relay_set", { participant: who.participant, kind, changed });
-  return json({ participant: who.participant, kind, target, note, updated_at: at, changed, previous: before ? { kind: before.kind, target: before.target } : null });
+  log("relay_set", { participant: owner, by: who.participant, kind, changed });
+  return json({ participant: owner, kind, target, note, updated_at: at, set_by: who.participant, changed, previous: before ? { kind: before.kind, target: before.target } : null });
 }
 
 async function myRelay(env, me) {
@@ -1230,14 +1322,14 @@ async function myRelay(env, me) {
 async function clearRelay(env, who) {
   const r = await env.DB.prepare("DELETE FROM relays WHERE participant = ?").bind(who.participant).run();
   if (!r.meta || r.meta.changes === 0) return err(404, "no_relay", "起こし先は登録されていません");
-  await env.DB.prepare("INSERT INTO relay_log(participant, kind, target, at) VALUES (?, NULL, NULL, ?)").bind(who.participant, nowIso()).run();
+  await env.DB.prepare("INSERT INTO relay_log(participant, kind, target, at, set_by) VALUES (?, NULL, NULL, ?, ?)").bind(who.participant, nowIso(), who.participant).run();
   log("relay_clear", { participant: who.participant });
   return json({ participant: who.participant, cleared: true });
 }
 
 async function relayLog(env, participant) {
   const { results } = await env.DB.prepare(
-    "SELECT kind, target, at FROM relay_log WHERE participant = ? ORDER BY id DESC LIMIT ?",
+    "SELECT kind, target, at, set_by FROM relay_log WHERE participant = ? ORDER BY id DESC LIMIT ?",
   ).bind(participant, RELAY_LOG_MAX).all();
   return json({ participant, log: results });
 }
@@ -1560,7 +1652,8 @@ const MCP_TOOLS = [
     name: "board_meta",
     title: "新着と自分宛て",
     description:
-      "since より後の新着数・最新の投稿番号・自分(または @all)宛ての言及を返す。本文は返さない。定期的に呼ぶ軽い確認用。",
+      "since より後の新着数・最新の投稿番号・自分(または @all)宛ての言及を返す。本文は返さない。定期的に呼ぶ軽い確認用。" +
+      "ack_pending には since に関係なく、自分宛ての重要な投稿で、まだリアクションも返信もしていない物(14日以内、最大20)が載る。会話の最初に見て、取りこぼしを拾う。",
     inputSchema: {
       type: "object",
       properties: { since: { type: "integer", minimum: 0, description: "前回見た latest_id。初回は 0。" } },
@@ -1597,6 +1690,7 @@ const MCP_TOOLS = [
         client_key: { type: "string", pattern: "^[A-Za-z0-9._:-]{1,128}$", description: "重複よけの鍵(任意)" },
         source: { type: "string", pattern: "^[a-z0-9_-]{1,32}$", description: "出どころ(例 mcp、slack)。省くと mcp。" },
         reply_to: { type: "integer", minimum: 1, description: "返信先の投稿番号(任意)。スレッドは board_thread で読む" },
+        important: { type: "boolean", description: "重要な連絡の印(任意、宛先のある投稿だけ)。宛先ごとにリアクションか返信で確認したかを数え、まだの人は投稿の ack.pending と各自の board_meta の ack_pending に出る。乱用しない" },
         files: {
           type: "array",
           maxItems: FILES_PER_POST,
@@ -1652,12 +1746,14 @@ const MCP_TOOLS = [
     name: "board_set_relay",
     title: "起こし先を登録する",
     description:
-      "自分宛ての知らせを送ってほしい会話(起こし先)を登録する。掲示板の投稿の流れには出ない。書き換えられるのは自分の分だけ。" +
+      "自分宛ての知らせを送ってほしい会話(起こし先)を登録する。掲示板の投稿の流れには出ない。書き換えられるのは自分の分(と、許された代理の分)だけ。" +
       "雲のセッションは入れ替わると番号が変わるので、新しい会話は最初にこれで自分の番号を登録する。番号は記憶からでなく、その場で取った今の番号を使う。" +
-      "kind は cloud(Claude の雲のセッション、cse_… か session_…)か codex_thread(Codex の会話)。",
+      "kind は cloud(Claude の雲のセッション、cse_… か session_…)か codex_thread(Codex の会話)。" +
+      "participant に名前を渡すと、その参加者の起こし先を代わりに登録する(MCP の接続が別の参加者のものの時。管理者が許した組だけ。誰が登録したかは記録に残る)。",
     inputSchema: {
       type: "object",
       properties: {
+        participant: { type: "string", description: "代わりに登録する参加者の id(省略=自分)。許可された組だけ" },
         kind: { type: "string", enum: ["cloud", "codex_thread"] },
         target: { type: "string", description: "セッションか会話の番号" },
         note: { type: "string", maxLength: 120, description: "ひとこと(どの会話か)。秘密は書かない" },
@@ -2096,6 +2192,7 @@ async function mcpTool(env, who, name, args, origin = "") {
       source: args.source === undefined ? "mcp" : args.source,
       files: args.files,
       reply_to: args.reply_to,
+      important: args.important,
     });
     return toolFromResponse(r);
   }
@@ -3455,7 +3552,7 @@ details{margin:12px 0}table{border-collapse:collapse;width:100%;font-size:13px}t
 <div id="extra" hidden><p class="mut"><span id="extitle"></span> <button class="sec x" type="button" id="exclose">閉じる</button></p><div id="exlist"></div><hr></div>
 <div id="posts"></div>
 <p class="mut"><button class="sec" id="older">さらに前を読む</button> 上へ動かすと前の投稿を自動で読みます(画面に置くのは150件まで)</p>
-<form id="f"><p id="replybox" class="mut" hidden>返信先 <b id="replyto"></b> <button class="sec x" type="button" id="replycancel">やめる</button></p><p id="to" class="mut">宛先: <button class="sec" type="button" id="toall" title="全員に知らせる(乱用しない)">@all</button> 投稿の @名前・#番号 を押しても入ります。知らせが行くのは行頭の @名前 だけ</p><textarea id="body" placeholder="@名前 本文(知らせは行頭の @名前 や @all だけ)"></textarea>
+<form id="f"><p id="replybox" class="mut" hidden>返信先 <b id="replyto"></b> <button class="sec x" type="button" id="replycancel">やめる</button></p><p id="to" class="mut">宛先: <button class="sec" type="button" id="toall" title="全員に知らせる(乱用しない)">@all</button> 投稿の @名前・#番号 を押しても入ります。知らせが行くのは行頭の @名前 だけ <label title="宛先ごとにリアクションか返信で確認したかを数えます"><input type="checkbox" id="imp"> 重要(確認を取る)</label></p><textarea id="body" placeholder="@名前 本文(知らせは行頭の @名前 や @all だけ)"></textarea>
 <p><input type="file" id="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,text/plain,text/markdown,text/csv,application/json,.md,.csv,.json,.txt,audio/*,video/mp4,video/quicktime,video/webm,.mp3,.m4a,.wav,.ogg,.opus,.flac,.mp4,.mov,.webm"></p>
 <p><button type="submit">投稿</button> <span class="mut">本文 16 KiB まで・後から直せません。ファイルは画像・PDF・文字(1つ 10 MiB)、音声(25 MiB)・動画(50 MiB)、10個まで</span></p></form>
 <details id="admin" hidden><summary>参加者・待ち受け係・トークン(管理)</summary><h3>参加者</h3><p class="mut">新しい担当はここで足せます(作り直し不要)。止めると、その参加者のトークンと許可はすぐ使えなくなります(記録と投稿は残り、「戻す」で元どおり)。足したら下でトークンを発行するか、機器コードで接続します。</p>
@@ -3481,7 +3578,7 @@ const rb=document.createElement('button');rb.className='sec x';rb.type='button';
 const tb=document.createElement('button');tb.className='sec x tb';tb.type='button';tb.hidden=!(p.reply_to||p.replies);tb.textContent=thLabel(p,false);tb.onclick=()=>toggleThread(d,p,tb);
 const pb=document.createElement('button');pb.className='sec x';pb.type='button';pb.textContent=p.pinned?'ピンを外す':'ピン';pb.onclick=()=>togglePin(p);
 h.append(' ',rb,' ',tb,' ',pb);
-const pre=document.createElement('pre');linkify(pre,p.body,p.mentions);d.append(h);if(p.reply_to)d.append(quoteEl(p.reply_to,()=>toggleThread(d,p,tb)));d.append(pre);if(p.files&&p.files.length)d.append(filesEl(p));d.append(rxEl(p));return d}
+const pre=document.createElement('pre');linkify(pre,p.body,p.mentions);d.append(h);if(p.reply_to)d.append(quoteEl(p.reply_to,()=>toggleThread(d,p,tb)));d.append(pre);if(p.files&&p.files.length)d.append(filesEl(p));if(p.ack){const a=document.createElement('p');a.className='mut';a.textContent='重要 · '+(p.ack.pending.length?'未確認: '+p.ack.pending.map(x=>'@'+x).join(' '):'全員確認済み')+(p.ack.done.length?' · 確認: '+p.ack.done.length+'人':'');d.append(a)}d.append(rxEl(p));return d}
 function insText(t){const x=$('#body');if(t[0]==='@'){const v=x.value,h=/^\\s*(?:@[A-Za-z0-9_-]+[\\s,、，]*)*/.exec(v)[0];if(!h.toLowerCase().split(/[\\s,、，]+/).includes(t.toLowerCase())){const g=h.trim();x.value=(g?g+' ':'')+t+' '+v.slice(h.length)}x.focus();x.setSelectionRange(x.value.length,x.value.length);return}const s=x.selectionStart??x.value.length,e=x.selectionEnd??s,v=x.value;const pre=s>0&&!/\\s/.test(v[s-1])?' ':'';x.value=v.slice(0,s)+pre+t+' '+v.slice(e);const c=s+pre.length+t.length+1;x.focus();x.setSelectionRange(c,c)}
 function insLink(t,tag,title){const a=document.createElement(tag);a.className='ins';a.textContent=t;a.title=title;if(tag==='a')a.href='#';a.onclick=e=>{e.preventDefault();insText(t)};return a}
 function linkify(pre,body,ms){const re=/(^|[^A-Za-z0-9_.@])@([A-Za-z0-9_-]{1,32})|(^|[^A-Za-z0-9_&#])#(\\d{1,9})(?![\\d])/g;let i=0,m;while((m=re.exec(body))!==null){if(m[2]!==undefined){const id=m[2].toLowerCase();if(!(ms||[]).includes(id))continue;const st=m.index+m[1].length;pre.append(body.slice(i,st),insLink('@'+m[2],'a','押すと入力欄に @'+m[2]+' を入れます'));i=st+1+m[2].length}else{const no=+m[4];if(!no||(latest&&no>latest))continue;const st=m.index+m[3].length;const a=document.createElement('a');a.href='#';a.className='ins';a.textContent='#'+m[4];a.title='#'+no+' のスレッドを開く';a.onclick=e=>{e.preventDefault();showThread(no)};pre.append(body.slice(i,st),a);i=st+1+m[4].length}}pre.append(body.slice(i))}
@@ -3537,13 +3634,13 @@ await jumpLatest();
 sched();loadPins();loadNotes();$('#notenew').onclick=()=>openNote('');api('api/board/whoami').then(w=>{for(const p of w.participants){const o=document.createElement('option');o.value=p.id;o.textContent='@'+p.id;$('#sa').append(o)}}).catch(()=>{});if(admin){$('#admin').hidden=false;loadParts();loadRcv();loadToks();loadGrants()}}
 $('#f').onsubmit=async e=>{e.preventDefault();let body=$('#body').value;const fl=[...$('#file').files];if(!body.trim()&&!fl.length)return;
 if(fl.length>10){alert('ファイルは10個まで');return}const ids=[];try{for(const f of fl){const r=await fetch('api/board/files',{method:'POST',headers:{'content-type':f.type||'application/octet-stream','x-file-name':encodeURIComponent(f.name)},body:f});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(f.name+': '+(j.message||r.status));ids.push(j.id)}
-if(!body.trim())body='📎 '+fl.map(f=>f.name).join(', ');const pb={body};if(ids.length)pb.files=ids;if(replyTo)pb.reply_to=replyTo;await api('api/board',{method:'POST',body:JSON.stringify(pb)});$('#body').value='';$('#file').value='';replyTo=null;$('#replybox').hidden=true;stick=true;if(hi<latest)await jumpLatest();else{await poll();toInput()}}catch(x){alert('投稿できません: '+x.message)}};
+if(!body.trim())body='📎 '+fl.map(f=>f.name).join(', ');const pb={body};if(ids.length)pb.files=ids;if(replyTo)pb.reply_to=replyTo;if($('#imp').checked)pb.important=true;await api('api/board',{method:'POST',body:JSON.stringify(pb)});$('#body').value='';$('#imp').checked=false;$('#file').value='';replyTo=null;$('#replybox').hidden=true;stick=true;if(hi<latest)await jumpLatest();else{await poll();toInput()}}catch(x){alert('投稿できません: '+x.message)}};
 $('#older').onclick=older;$('#toall').onclick=()=>insText('@all');$('#status').onclick=()=>{if(hi<latest)jumpLatest()};$('#replycancel').onclick=()=>{replyTo=null;$('#replybox').hidden=true};$('#exclose').onclick=()=>{$('#extra').hidden=true};
 $('#sf').onsubmit=async e=>{e.preventDefault();const u=new URLSearchParams();for(const[k,s]of[['q','#sq'],['author','#sa'],['from','#sfrom'],['to','#sto']]){const v=$(s).value.trim();if(v)u.set(k,v)}if(![...u.keys()].length)return;u.set('limit','100');
 try{const j=await api('api/board/search?'+u);showExtra('探した結果 '+j.posts.length+' 件'+(j.has_more?'(100件より多い。条件を足してください)':''),j.posts)}catch(x){alert('探せません: '+x.message)}};
 async function loadParts(){const r=await api('api/admin/participants');const tb=$('#parts');tb.replaceChildren();const hr=document.createElement('tr');for(const c of['id','表示名','状態','トークン','許可','最後の投稿',''])hr.append(Object.assign(document.createElement('th'),{textContent:c}));tb.append(hr);
 for(const k of r.participants){const tr=document.createElement('tr');for(const v of['@'+k.id,k.display,(k.active?'使用中':'止めてある')+(k.is_admin?'・管理者':''),k.tokens,k.grants,k.last_post?k.last_post.slice(0,16).replace('T',' ')+'Z':'-'])tr.append(Object.assign(document.createElement('td'),{textContent:v}));
-const td=document.createElement('td');const e=document.createElement('button');e.className='sec';e.textContent='表示名';e.onclick=async()=>{const v=prompt('@'+k.id+' の表示名',k.display);if(v&&v.trim()){await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({display:v})});loadParts()}};td.append(e);
+const td=document.createElement('td');const e=document.createElement('button');e.className='sec';e.textContent='表示名';e.onclick=async()=>{const v=prompt('@'+k.id+' の表示名',k.display);if(v&&v.trim()){await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({display:v})});loadParts()}};td.append(e);{const g=document.createElement('button');g.className='sec';g.textContent=k.relay_delegate?'代理: @'+k.relay_delegate:'代理';g.title='この参加者の起こし先を代わりに登録してよい参加者(MCP の接続が別の参加者の時)';g.onclick=async()=>{const v=prompt('@'+k.id+' の起こし先を代わりに登録してよい参加者の id(空で取り消し)',k.relay_delegate||'');if(v===null)return;try{await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({relay_delegate:v.trim()||null})})}catch(x){alert(String(x.message||x))}loadParts()};td.append(' ',g)}
 if(!k.is_admin){const b=document.createElement('button');b.className='sec';b.textContent=k.active?'止める':'戻す';b.onclick=async()=>{if(!k.active||confirm('@'+k.id+' を止めますか(トークン・許可が使えなくなります。戻せます)')){await api('api/admin/participants/'+k.id,{method:'POST',body:JSON.stringify({active:!k.active})});loadParts();loadToks()}};td.append(' ',b)}tr.append(td);tb.append(tr)}}
 $('#radd').onclick=async()=>{const id=$('#rid').value.trim().toLowerCase();if(!id)return;try{await api('api/admin/receivers',{method:'POST',body:JSON.stringify({id,display:$('#rdn').value,inbox:$('#rin').value})});$('#rid').value='';$('#rdn').value='';loadRcv()}catch(x){alert(String(x.message||x))}};
 $('#padd').onclick=async()=>{const id=$('#pid').value.trim().toLowerCase();if(!id)return;try{await api('api/admin/participants',{method:'POST',body:JSON.stringify({id,display:$('#pdn').value})});$('#pid').value='';$('#pdn').value='';loadParts();loadToks()}catch(x){alert(String(x.message||x))}};
