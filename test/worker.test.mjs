@@ -123,7 +123,7 @@ test("meta: counts, direct vs all, own posts excluded", async () => {
   assert.equal(m.j.new_count, 4);
   assert.deepEqual(m.j.mentions.map((x) => [x.id, x.author, x.kind]), [[2, "alice", "direct"], [4, "dave", "all"]]);
   const m2 = await call(env, "/board/meta?since=4", { token: tokens.bob });
-  assert.deepEqual(m2.j, { latest_id: 4, new_count: 0, mentions: [], mentions_truncated: false });
+  assert.deepEqual(m2.j, { latest_id: 4, new_count: 0, mentions: [], mentions_truncated: false, ack_pending: [] });
   const m3 = await call(env, "/board/meta?since=2", { token: tokens.carol });
   assert.deepEqual(m3.j.mentions.map((x) => x.id), [3, 4]);
   // meta は本文を含まない
@@ -1373,4 +1373,38 @@ test("relay: delegate can set another participant's relay by name, only when the
   // 取り消すと不可に戻る
   await app(env, fx, "/app/api/admin/participants/alice", jwt, { method: "POST", body: { relay_delegate: null }, headers: h });
   assert.equal((await set("bob", { participant: "alice", kind: "cloud", target: "cse_01ABCDEFGHIJKLMNOP" }, 4)).j.result.isError, true);
+});
+
+// ---------------------------------------------------------------- 重要な投稿の確認待ち
+test("important: ack pending/done by reaction or reply, meta ack_pending regardless of since", async () => {
+  const { env, tokens } = await setup();
+  const post = (t, body) => call(env, "/board", { token: tokens[t], method: "POST", body });
+  // 宛先のない投稿には付けられない・型の検査
+  assert.equal((await post("alice", { body: "宛先なし", important: true })).status, 400);
+  assert.equal((await post("alice", { body: "@bob x", important: "yes" })).status, 400);
+  const a = await post("alice", { body: "@all 大事なお知らせ", important: true });
+  assert.equal(a.status, 201);
+  assert.equal(a.j.important, true);
+  const b = await post("alice", { body: "@bob 普通の連絡" });
+  const read1 = await call(env, "/board", { token: tokens.dave });
+  const pa = read1.j.posts.find((x) => x.id === a.j.id);
+  assert.equal(pa.important, true);
+  assert.deepEqual(pa.ack, { pending: ["bob", "carol", "dave"], done: [] });
+  assert.equal(read1.j.posts.find((x) => x.id === b.j.id).ack, undefined);
+  // meta: since が最新でも ack_pending は載る。投稿者には載らない
+  const latest = read1.j.latest_id;
+  const m1 = await call(env, `/board/meta?since=${latest}`, { token: tokens.bob });
+  assert.deepEqual(m1.j.ack_pending.map((x) => x.id), [a.j.id]);
+  assert.deepEqual((await call(env, `/board/meta?since=0`, { token: tokens.alice })).j.ack_pending, []);
+  // bob はリアクション、dave は返信で確認
+  assert.equal((await call(env, "/board/reactions", { token: tokens.bob, method: "POST", body: { post_id: a.j.id, emoji: "👀" } })).status, 201);
+  await post("dave", { body: "了解です", reply_to: a.j.id });
+  assert.deepEqual((await call(env, `/board/meta?since=${latest}`, { token: tokens.bob })).j.ack_pending, []);
+  const th = await call(env, `/board/thread/${a.j.id}`, { token: tokens.dave });
+  assert.deepEqual(th.j.posts[0].ack, { pending: ["carol"], done: ["bob", "dave"] });
+  // MCP からも付けられる
+  const r = await rpc(env, tokens.carol, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_post", arguments: { body: "@alice 見てください", important: true } } });
+  assert.equal(r.j.result.isError, undefined);
+  const mm = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_meta", arguments: { since: 0 } } });
+  assert.equal(JSON.parse(mm.j.result.content[0].text).ack_pending.length, 1);
 });
