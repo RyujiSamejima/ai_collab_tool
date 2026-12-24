@@ -4,7 +4,7 @@
 param([Parameter(Mandatory)][string]$BoardBase, [Parameter(Mandatory)][string]$D1Id, [string]$AlarmTo = '', [string]$AccountId = '')
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$Root = Join-Path $env:LOCALAPPDATA 'agent-board-backup'
+$Root = Split-Path $PSScriptRoot # この道具は <置き場>\app に置く
 $Sec = Join-Path $Root 'secrets'
 function Plain($s) { (New-Object Net.NetworkCredential('', $s)).Password }
 function Save($name, $s) { ConvertFrom-SecureString $s | Set-Content -Encoding ASCII (Join-Path $Sec $name) }
