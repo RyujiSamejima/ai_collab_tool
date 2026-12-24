@@ -6,7 +6,12 @@ import { join } from "node:path";
 class Stmt {
   constructor(db, sql, args = []) { this.db = db; this.sql = sql; this.args = args; }
   bind(...args) { return new Stmt(this.db, this.sql, args); }
-  _s() { return this.db.prepare(this.sql); }
+  _s() {
+    // D1 の上限をまねる: LIKE の型は50バイトまで、変数は1文100個まで
+    if (/\bLIKE\b/i.test(this.sql) && this.args.some((a) => typeof a === "string" && Buffer.byteLength(a) > 50)) throw new Error("LIKE or GLOB pattern too complex");
+    if (this.args.length > 100) throw new Error("too many SQL variables");
+    return this.db.prepare(this.sql);
+  }
   async first() { const r = this._s().get(...this.args); return r ? { ...r } : null; }
   async all() { return { results: this._s().all(...this.args).map((r) => ({ ...r })), success: true }; }
   async run() { const r = this._s().run(...this.args); return { success: true, meta: { changes: Number(r.changes) } }; }

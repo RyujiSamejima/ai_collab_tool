@@ -906,6 +906,48 @@ test("search: words (all), author, dates, paging; LIKE wildcards are literal", a
   assert.equal(m.j.result.structuredContent.posts.length, 1);
 });
 
+test("search: Japanese words over 16 chars (D1 LIKE pattern limit)", async () => {
+  const { env, tokens } = await setup();
+  const w17 = "あいうえおかきくけこさしすせそたち";
+  const w100 = "長".repeat(100);
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: `前 ${w17} 後` } });
+  await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: w100 + " ABC\\_x" } });
+  for (const [q, n] of [[w17, 1], [w17.slice(0, 16), 1], [w17 + "無", 0], [w100, 1], [w100 + "長", 400], ["abc\\_X", 1], ["abc__x", 0]]) {
+    const r = await call(env, "/board/search?q=" + encodeURIComponent(q), { token: tokens.bob });
+    if (n === 400) assert.equal(r.status, 400);
+    else assert.deepEqual([r.status, r.j.posts.length], [200, n], q);
+  }
+});
+
+test("search and pins: extras match the list, in a fixed number of D1 calls", async () => {
+  const { env, tokens } = await setup();
+  const db = env.DB.raw;
+  const t = "2026-12-11T00:00:00.000Z";
+  for (let i = 1; i <= 600; i++) {
+    db.prepare("INSERT INTO posts(author, created_at, body, mentions, reply_to, important) VALUES (?,?,?,?,?,?)")
+      .run(i % 6 ? "alice" : "dave", t, "p" + i, i % 60 ? "[]" : '["bob","carol"]', i % 5 === 1 && i > 6 ? i - 5 : i % 7 === 0 ? i - 1 : null, i % 60 ? 0 : 1);
+    if (i % 4 === 0) db.prepare("INSERT INTO reactions VALUES (?,?,?,?)").run(i, "bob", "👀", t);
+    if (i % 90 === 0) db.prepare("INSERT INTO pins VALUES (?,?,?,NULL)").run(i, "bob", t);
+    if (i % 9 === 0) for (const k of ["b", "a"]) db.prepare("INSERT INTO files(id,uploader,name,type,size,sha256,created_at,post_id) VALUES (?,?,?,?,?,?,?,?)").run(`f_${k}${i}`, "dave", k, "text/plain", 1, "x", t, i);
+  }
+  const all = new Map();
+  for (let s = 0; s < 600; s += 100) for (const p of (await call(env, `/board?since=${s}&limit=100`, { token: tokens.bob })).j.posts) all.set(p.id, p);
+  let calls = 0;
+  const count = (st) => ({ st, bind: (...a) => count(st.bind(...a)), first: () => (calls++, st.first()), all: () => (calls++, st.all()), run: () => (calls++, st.run()) });
+  const DB = { prepare: (q) => count(env.DB.prepare(q)), batch: (a) => (calls++, env.DB.batch(a.map((x) => x.st))) };
+  const measure = async (path) => { calls = 0; const r = await call({ ...env, DB }, path, { token: tokens.bob }); assert.equal(r.status, 200); return [r.j, calls]; };
+  const few = (await measure("/board/search?author=dave&limit=20"))[1];
+  const [found, many] = await measure("/board/search?author=dave&limit=100");
+  assert.deepEqual(found.posts.map((p) => p.id), Array.from({ length: 100 }, (_, i) => 600 - i * 6));
+  for (const p of found.posts) assert.deepEqual(p, all.get(p.id));
+  assert.ok(found.posts.some((p) => p.files) && found.posts.some((p) => p.pinned) && found.posts.some((p) => p.reactions) && found.posts.some((p) => p.replies) && found.posts.some((p) => p.ack));
+  assert.ok(many <= few, `${many} calls for 100, ${few} for 20`);
+  const [pins, pinCalls] = await measure("/board/pins");
+  assert.equal(pins.pins.length, 6);
+  for (const x of pins.pins) assert.deepEqual(x.post, all.get(x.post_id));
+  assert.ok(pinCalls <= few);
+});
+
 test("pins: anyone pins, only pinner or admin unpins, shown in lists", async () => {
   const { env, tokens } = await setup();
   const p = await call(env, "/board", { token: tokens.alice, method: "POST", body: { body: "決定: 枠50" } });
