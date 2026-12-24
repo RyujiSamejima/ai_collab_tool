@@ -439,14 +439,22 @@ async function ackAddressees(env, post, active) {
   return set;
 }
 
+// 投稿の番号の並びを絞る条件。続き番号なら範囲、飛び飛びなら番号を JSON 1つで渡す。
+// 飛び飛びを範囲で引くと間の投稿の分まで読み、IN (?, ?, …) は D1 の変数の上限(1文100個)に当たる。
+function idFilter(ids) {
+  const lo = Math.min(...ids), hi = Math.max(...ids);
+  if (hi - lo + 1 === ids.length) return { cond: "BETWEEN ? AND ?", args: [lo, hi] };
+  return { cond: "IN (SELECT value FROM json_each(?))", args: [JSON.stringify(ids)] };
+}
+
 async function ackedBy(env, ids) {
   // 投稿ごとに、リアクションか返信をした参加者
   const out = new Map(ids.map((id) => [id, new Set()]));
   if (ids.length === 0) return out;
-  const lo = Math.min(...ids), hi = Math.max(...ids);
+  const { cond, args } = idFilter(ids);
   const [rx, rp] = await env.DB.batch([
-    env.DB.prepare("SELECT DISTINCT post_id AS id, participant AS who FROM reactions WHERE post_id BETWEEN ? AND ?").bind(lo, hi),
-    env.DB.prepare("SELECT DISTINCT reply_to AS id, author AS who FROM posts WHERE reply_to BETWEEN ? AND ?").bind(lo, hi),
+    env.DB.prepare(`SELECT DISTINCT post_id AS id, participant AS who FROM reactions WHERE post_id ${cond}`).bind(...args),
+    env.DB.prepare(`SELECT DISTINCT reply_to AS id, author AS who FROM posts WHERE reply_to ${cond}`).bind(...args),
   ]);
   for (const r of [...rx.results, ...rp.results]) if (out.has(r.id)) out.get(r.id).add(r.who);
   return out;
@@ -789,16 +797,15 @@ async function deleteFile(env, who, id) {
   return json({ id, deleted: true });
 }
 
-// 投稿の並び(番号の連続した範囲)にファイルを付ける。D1 の変数の数の上限を避けて範囲で引く
+// 投稿の並びにファイル・ピン・リアクション・返信数を付ける。番号は飛んでいてよい(同じ番号は重ねない)
 async function attachFiles(env, posts) {
   if (posts.length === 0) return posts;
-  let lo = Infinity, hi = -Infinity;
-  for (const p of posts) { if (p.id < lo) lo = p.id; if (p.id > hi) hi = p.id; }
+  const { cond, args } = idFilter(posts.map((p) => p.id));
   const [fr, pr, rr, cr] = await env.DB.batch([
-    env.DB.prepare(`SELECT ${FILE_COLS} FROM files WHERE post_id BETWEEN ? AND ? ORDER BY created_at, id`).bind(lo, hi),
-    env.DB.prepare("SELECT post_id FROM pins WHERE post_id BETWEEN ? AND ?").bind(lo, hi),
-    env.DB.prepare(REACTION_RANGE_SQL).bind(lo, hi),
-    env.DB.prepare("SELECT reply_to AS id, COUNT(*) AS n FROM posts WHERE reply_to BETWEEN ? AND ? GROUP BY reply_to").bind(lo, hi),
+    env.DB.prepare(`SELECT ${FILE_COLS} FROM files WHERE post_id ${cond} ORDER BY created_at, id`).bind(...args),
+    env.DB.prepare(`SELECT post_id FROM pins WHERE post_id ${cond}`).bind(...args),
+    env.DB.prepare(reactionSql(cond)).bind(...args),
+    env.DB.prepare(`SELECT reply_to AS id, COUNT(*) AS n FROM posts WHERE reply_to ${cond} GROUP BY reply_to`).bind(...args),
   ]);
   const nrep = new Map(cr.results.map((r) => [r.id, r.n]));
   for (const p of posts) if (nrep.has(p.id)) p.replies = nrep.get(p.id);
@@ -863,10 +870,6 @@ async function thread(env, id) {
   return json({ root_id: root.id, posts, truncated });
 }
 
-function likeEsc(s) {
-  return s.replace(/[\\%_]/g, (c) => "\\" + c);
-}
-
 // 検索: q(空白で区切った語をすべて含む、大文字小文字は区別しない)・author・from/to(ISO 日時か日付)・before(この番号より前)。新しい順
 async function search(env, opts) {
   const where = [];
@@ -877,8 +880,8 @@ async function search(env, opts) {
     if (terms.length > SEARCH_TERMS_MAX) return err(400, "bad_q", `at most ${SEARCH_TERMS_MAX} words`);
     for (const t of terms) {
       if (t.length > 100) return err(400, "bad_q", "a word is too long");
-      where.push("lower(body) LIKE ? ESCAPE '\\'");
-      args.push("%" + likeEsc(t.toLowerCase()) + "%");
+      where.push("instr(lower(body), ?) > 0"); // LIKE の型は D1 では50バイトまで(日本語16字)なので使わない
+      args.push(t.toLowerCase());
     }
   }
   if (opts.author !== undefined && opts.author !== null && opts.author !== "") {
@@ -910,9 +913,8 @@ async function search(env, opts) {
   ).bind(...args, limit + 1).all();
   const has_more = results.length > limit;
   const rows = results.slice(0, limit);
-  // 並びは新しい順なので、ファイルとピンは1件ずつ範囲で引く代わりにまとめて
   const posts = rows.map(shapePost);
-  for (const p of posts) await attachFiles(env, [p]);
+  await attachFiles(env, posts);
   return json({ posts, has_more, next_before: has_more ? rows[rows.length - 1].id : null });
 }
 
@@ -922,8 +924,9 @@ async function listPins(env) {
        FROM pins pn JOIN posts p ON p.id = pn.post_id ORDER BY pn.pinned_at DESC LIMIT ?`,
   ).bind(PINS_MAX).all();
   const pins = [];
-  for (const r of results) {
-    const post = (await attachFiles(env, [shapePost(r)]))[0];
+  const posts = await attachFiles(env, results.map(shapePost));
+  for (const [i, r] of results.entries()) {
+    const post = posts[i];
     const pin = { post_id: r.post_id, pinned_by: r.pinned_by, pinned_at: r.pinned_at, post };
     if (r.note) pin.note = r.note;
     pins.push(pin);
@@ -977,7 +980,7 @@ const REACTIONS = [
 ];
 const REACTION_ORDER = new Map(REACTIONS.map(([e], i) => [e, i]));
 const REACTION_RANGE_MAX = 500;
-const REACTION_RANGE_SQL = "SELECT post_id, emoji, participant FROM reactions WHERE post_id BETWEEN ? AND ? ORDER BY post_id, created_at, participant";
+const reactionSql = (cond) => `SELECT post_id, emoji, participant FROM reactions WHERE post_id ${cond} ORDER BY post_id, created_at, participant`;
 
 function reactionEmoji(v) {
   if (typeof v !== "string") return null;
@@ -1031,7 +1034,7 @@ async function listReactions(env, url) {
   const to = intParam(url, "to", 0, 1, Number.MAX_SAFE_INTEGER);
   if (Number.isNaN(from) || Number.isNaN(to) || !from || !to || to < from) return err(400, "bad_range", "give from and to (post ids, from <= to)");
   if (to - from >= REACTION_RANGE_MAX) return err(400, "bad_range", `at most ${REACTION_RANGE_MAX} posts`);
-  const { results } = await env.DB.prepare(REACTION_RANGE_SQL).bind(from, to).all();
+  const { results } = await env.DB.prepare(reactionSql("BETWEEN ? AND ?")).bind(from, to).all();
   const rx = groupReactions(results);
   return json({ reactions: [...rx].map(([post_id, list]) => ({ post_id, reactions: list })), choices: REACTIONS.map(([emoji, name, meaning]) => ({ emoji, name, meaning })) });
 }
