@@ -1,5 +1,5 @@
 // 写しの道具を、本物の Worker と D1 をまねた口に対して通しで動かす(架空データ)
-import http from "node:http";import {spawn} from "node:child_process";import {createHash} from "node:crypto";import {readFileSync,writeFileSync,rmSync,readdirSync,existsSync,mkdirSync,mkdtempSync} from "node:fs";import {DatabaseSync} from "node:sqlite";
+import http from "node:http";import {spawn} from "node:child_process";import {createHash} from "node:crypto";import {readFileSync,writeFileSync,rmSync,readdirSync,existsSync,mkdirSync,mkdtempSync} from "node:fs";
 import {test} from "node:test";import assert from "node:assert/strict";import {fileURLToPath} from "node:url";import {tmpdir} from "node:os";import {join} from "node:path";
 import {fakeD1} from "./fake-d1.mjs";import {handle} from "../src/worker.js";
 test("board-backup: backup, verify, ledger, restore and failure cases", async () => {
@@ -7,7 +7,7 @@ const here=(p)=>fileURLToPath(new URL(p,import.meta.url));const TOOL=here("../to
 let srv;try{
 const sh=x=>createHash("sha256").update(x).digest("hex");const DB=fakeD1(here("../migrations/")),db=DB.raw;const store=new Map();
 const FILES={async put(k,v){store.set(k,Buffer.from(v))},async get(k){return store.has(k)?{body:store.get(k)}:null},async delete(k){store.delete(k)}};
-const t="2026-12-20T00:00:00.000Z";const tk={};for(const [id,a] of [["tool",0],["backup",0],["a",1]]){db.prepare("INSERT INTO participants(id,display,is_admin,notify_email,created_at) VALUES(?,?,?,?,?)").run(id,id,a,a?"x@example.test":null,t);tk[id]="qdb_"+id.padEnd(43,"z");db.prepare("INSERT INTO tokens(hash,participant,created_at) VALUES(?,?,?)").run(sh(tk[id]),id,t)}
+const t="2026-12-20T00:00:00.000Z";const tk={};for(const [id,a] of [["tool",0],["backup",0],["a",1]]){db.prepare("INSERT INTO participants(id,display,is_admin,access_email,notify_email,created_at) VALUES(?,?,?,?,?,?)").run(id,id,a,a?"old-admin@example.test":null,a?"x@example.test":null,t);tk[id]="qdb_"+id.padEnd(43,"z");db.prepare("INSERT INTO tokens(hash,participant,created_at) VALUES(?,?,?)").run(sh(tk[id]),id,t)}
 for(let i=1;i<=300;i++)db.prepare("INSERT INTO posts(author,created_at,body,mentions,reply_to) VALUES('a',?,?,?,?)").run(t,`it's ${i}\n;-- "x" 🐋`,i%5?"[]":'["tool","all"]',i%4||i<4?null:i-3);
 const env={DB,FILES};const api=async(m,p,b,u="a",ct="application/json")=>{const r=await handle(new Request("https://x"+p,{method:m,headers:{authorization:"Bearer "+tk[u],"cf-connecting-ip":"1.1.1.1","content-type":ct},body:b}),env);return {s:r.status,j:await r.json().catch(()=>null)}};
 const up=async(c,post)=>{const f=(await api("POST","/board/files?name=n.txt",c,"a","text/plain")).j;if(post)await api("POST","/board",JSON.stringify({body:"f",files:[f.id]}));return f.id};
@@ -23,12 +23,40 @@ const ok=(n,c,x="")=>assert.ok(c,n+" "+x);const wait=ms=>new Promise(r=>setTimeo
 let r=await run(["backup"]);ok("初回",r.c===0&&/"fetched":3/.test(r.o),r.o);const note=(await api("GET","/board/notes/ops/board-backup-status")).j.note;ok("状態のメモ",note.rev===1&&note.updated_by==="backup",JSON.stringify(note));
 const before=db.prepare("SELECT count(*) n FROM posts").get().n;await wait(1100);race=2;r=await run(["backup"]);ok("読む途中の書き込み→読み直す。添付は取り直さない",r.c===0&&/"fetched":0/.test(r.o),r.o);
 ok("平文が残らない",!readdirSync(R,{recursive:true}).some(f=>{try{return /INSERT INTO|it's 1/.test(readFileSync(R+"/"+f,"latin1"))}catch{return false}}));
-r=await run(["verify"]);ok("検査",r.c===0&&!/不合格/.test(r.o),r.o);
+r=await run(["verify"]);ok("検査",r.c===0&&!/不合格/.test(r.o)&&/世代の整合: 合格/.test(r.o)&&/復旧の可否: 読み取り専用/.test(r.o),r.o);
 await api("DELETE","/board/files/"+f2);await api("DELETE","/board/files/"+f3);r=await run(["ledger"]);let L=JSON.parse(readFileSync(R+"/ledger.json"));ok("台帳: 付いた添付と未添付の両方の削除",r.c===0&&L.deleted_files.length===2&&L.deleted_files.some(f=>f.id===f3),r.o);
 r=await run(["verify"]);ok("削除の後も前の世代が合格",r.c===0,r.o);
-r=await run(["extract",readdirSync(R+"/gen")[0],join(W,"x")]);ok("取り出し",r.c===0,r.o);
-const xd=join(W,"x");const d2=new DatabaseSync(":memory:");d2.exec("BEGIN;"+readFileSync(xd+"/d1.sql","utf8")+"COMMIT;"+readFileSync(xd+"/sanitize.sql","utf8"));
-ok("取り出した物: 消した添付を含まない・全表一致",readdirSync(xd+"/files").join()===f1&&JSON.stringify(d2.prepare("SELECT * FROM posts").all())===JSON.stringify(db.prepare("SELECT * FROM posts WHERE id<=302").all())&&d2.prepare("SELECT count(*) n FROM tokens").get().n===0);
+const g1=readdirSync(R+"/gen")[0];
+// 取り出した物を空の DB に流し、本物の Worker で開く
+const restore=(dir)=>{const D=fakeD1(here("../migrations/"));const x=D.raw;x.exec("PRAGMA foreign_keys=OFF");for(const o of x.prepare("SELECT type,name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all())x.exec(`DROP TABLE "${o.name}"`);x.exec("PRAGMA foreign_keys=ON;BEGIN;"+readFileSync(dir+"/d1.sql","utf8")+"COMMIT;"+readFileSync(dir+"/sanitize.sql","utf8"));return D};
+const kp=await crypto.subtle.generateKey({name:"RSASSA-PKCS1-v1_5",modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:"SHA-256"},true,["sign","verify"]);const pub={...await crypto.subtle.exportKey("jwk",kp.publicKey),kid:"k"};
+const me=async(D,email)=>{const b=o=>Buffer.from(JSON.stringify(o)).toString("base64url"),h=b({alg:"RS256",kid:"k"})+"."+b({aud:["aud"],iss:"https://team.example",exp:Math.floor(Date.now()/1e3)+600,email});const jwt=h+"."+Buffer.from(await crypto.subtle.sign("RSASSA-PKCS1-v1_5",kp.privateKey,Buffer.from(h))).toString("base64url");
+ const q=await handle(new Request("https://x/app/api/me",{headers:{"cf-connecting-ip":"1.1.1.1","cf-access-jwt-assertion":jwt}}),{DB:D,FILES,ACCESS_TEAM_DOMAIN:"team.example",ACCESS_AUD:"aud"},{fetchImpl:async()=>Response.json({keys:[pub]})});return {s:q.status,j:await q.json()}};
+const call=async(D,m,p,b,tok)=>(await handle(new Request("https://x"+p,{method:m,headers:{authorization:"Bearer "+tok,"cf-connecting-ip":"1.1.1.1","content-type":"application/json"},body:b}),{DB:D,FILES})).status;
+const allow=(D)=>{D.raw.prepare("UPDATE participants SET active=1,is_admin=1,access_email='new-admin@example.test' WHERE id='tool'").run();D.raw.prepare("INSERT INTO tokens(hash,participant,created_at) VALUES(?,'tool',?)").run(sh("qdb_"+"n".repeat(43)),t);return "qdb_"+"n".repeat(43)};
+ok("前提: 本番では昔の管理者が入れる",(await me(DB,"old-admin@example.test")).j.is_admin===true);
+r=await run(["extract",g1,join(W,"full0"),"full"]);ok("最後の台帳でないと full は断る",r.c===1&&/最後の台帳ではない/.test(r.o)&&!existsSync(join(W,"full0")),r.o);
+r=await run(["extract",g1,join(W,"ro")]);ok("既定は読み取り専用・添付なし",r.c===0&&!existsSync(join(W,"ro/files")),r.o);
+{const D=restore(join(W,"ro"));let q=await me(D,"old-admin@example.test");ok("復元後: 昔の管理者は入れない",q.s===401,JSON.stringify(q));ok("復元後: 昔のトークンは 401",await call(D,"GET","/board",undefined,tk.a)===401);
+ const n=allow(D);q=await me(D,"new-admin@example.test");ok("許可リストから戻した人は入れる",q.s===200&&q.j.is_admin===true,JSON.stringify(q));ok("読める",await call(D,"GET","/board",undefined,n)===200);ok("添付は全部 410",await call(D,"GET","/board/files/"+f1,undefined,n)===410);
+ const c=D.raw.prepare("SELECT count(*) n FROM posts").get().n;await call(D,"POST","/board",'{"body":"x"}',n).catch(()=>0);ok("投稿は入らない",D.raw.prepare("SELECT count(*) n FROM posts").get().n===c)}
+r=await run(["ledger","final"]);ok("最後の台帳",r.c===0&&/最後の台帳/.test(r.o),r.o);r=await run(["verify",g1]);ok("全部戻せる",r.c===0&&/復旧の可否: 全部戻せる/.test(r.o),r.o);
+r=await run(["extract",g1,join(W,"x"),"full"]);ok("取り出し",r.c===0,r.o);const xd=join(W,"x");
+{const D=restore(xd),x=D.raw;ok("取り出した物: 消した添付を含まない・全表一致",readdirSync(xd+"/files").join()===f1&&JSON.stringify(x.prepare("SELECT * FROM posts").all())===JSON.stringify(db.prepare("SELECT * FROM posts WHERE id<=302").all())&&x.prepare("SELECT count(*) n FROM tokens").get().n===0);
+ ok("full でも昔の管理者は入れない",(await me(D,"old-admin@example.test")).s===401);const n=allow(D);ok("生きた添付は出る・消した添付は 410・投稿できる",await call(D,"GET","/board/files/"+f1,undefined,n)===200&&await call(D,"GET","/board/files/"+f2,undefined,n)===410&&await call(D,"POST","/board",'{"body":"x"}',n)===201)}
+// 台帳の欠落・破損・古い物
+const LP=R+"/ledger.json",HP=R+"/ledger-history.ndjson",good=readFileSync(LP),hist=readFileSync(HP,"utf8"),oldL=JSON.stringify({...JSON.parse(good),deleted_files:[]});
+for(const [what,make,re] of [["欠落",()=>rmSync(LP),/台帳がありません/],["破損",()=>writeFileSync(LP,good.subarray(0,20)),/台帳が壊れて/],["古い",()=>writeFileSync(LP,oldL),/古い物/],["履歴の欠落",()=>rmSync(HP),/履歴/]]){
+ make();const s0=existsSync(LP)&&readFileSync(LP,"utf8");for(const c of ["backup","ledger","verify"]){r=await run([c],{BOARD_TOKEN:"bad"});ok(`台帳の${what}: ${c} は失敗`,r.c===1&&re.test(r.o),r.o)}
+ ok(`台帳の${what}: 整合は合格、復旧は読み取り専用だけ`,/世代の整合: 合格/.test(r.o)&&/復旧の可否: 読み取り専用・添付なしだけ/.test(r.o),r.o);ok(`台帳の${what}: 勝手に作り直さない`,(existsSync(LP)&&readFileSync(LP,"utf8"))===s0);
+ r=await run(["extract",g1,join(W,"no"),"full"]);ok(`台帳の${what}: full は断る`,r.c===1&&!existsSync(join(W,"no")),r.o);writeFileSync(LP,good);writeFileSync(HP,hist)}
+rmSync(LP);rmSync(HP);r=await run(["ledger","rebuild"]);L=JSON.parse(readFileSync(LP));ok("作り直し: 消した添付を両方拾う",r.c===0&&[f2,f3].every(f=>L.deleted_files.some(x=>x.id===f))&&L.high_water===302&&!L.final_at,r.o);
+r=await run(["verify"]);ok("作り直した後は合格",r.c===0,r.o);
+// 外からの見張り
+const CK=here("../tools/board-backup/check-status.mjs");const look=(x={})=>new Promise(z=>{const p=spawn("node",[CK],{env:{PATH:process.env.PATH,BOARD_BASE:base+"/board",BOARD_TOKEN:tk.tool,...x}});let o="";p.stdout.on("data",d=>o+=d);p.on("close",c=>z({c,o:o.trim()}))});
+r=await look();ok("見張り: 正常",r.c===0,r.o);r=await look({BOARD_TOKEN:"bad"});ok("見張り: 読めない",r.c===1&&/HTTP 401/.test(r.o),r.o);r=await look({BOARD_BASE:"http://127.0.0.1:1/board"});ok("見張り: 掲示板の停止",r.c===1&&/つながりません/.test(r.o),r.o);
+const nb=db.prepare("SELECT body FROM notes WHERE path='ops/board-backup-status'").get().body,setNote=b=>db.prepare("UPDATE notes SET body=? WHERE path='ops/board-backup-status'").run(b);
+setNote(nb.replace(/UTC\): \S+/,"UTC): "+new Date(Date.now()-25*3600e3).toISOString()));r=await look();ok("見張り: 25時間前は異常",r.c===1&&/25\.0時間前/.test(r.o),r.o);setNote("x");r=await look();ok("見張り: 時刻なし",r.c===1&&/時刻を読めません/.test(r.o),r.o);setNote(nb);
 await wait(1100);const f4=await up("four",1);corrupt=true;const g0=readdirSync(R+"/gen").length;r=await run(["backup"]);corrupt=false;ok("添付が壊れて届く→失敗・世代は残る",r.c===1&&readdirSync(R+"/gen").length===g0,r.o);
 const post=db.prepare("SELECT author,body,mentions FROM posts ORDER BY id DESC LIMIT 1").get();ok("失敗の投稿",post.author==="backup"&&post.mentions==='["tool"]',JSON.stringify(post));
 const cnt=()=>db.prepare("SELECT count(*) n FROM posts WHERE author='backup'").get().n;const c1=cnt();down=true;r=await run(["backup"]);down=false;ok("D1 が落ちている→失敗、投稿は1日1回",r.c===1&&cnt()===c1,r.o);

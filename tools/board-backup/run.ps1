@@ -1,5 +1,5 @@
 ﻿# 写しを動かす。鍵を開いて環境変数で渡し、結果を記録に残す。
-#   powershell -ExecutionPolicy Bypass -File run.ps1 backup | ledger | verify [世代] | extract <世代> <フォルダ>
+#   powershell -ExecutionPolicy Bypass -File run.ps1 backup | ledger [final | rebuild] | verify [世代] | extract <世代> <フォルダ> [full]
 $ErrorActionPreference = 'Stop'
 $Root = Join-Path $env:LOCALAPPDATA 'agent-board-backup'
 $Sec = Join-Path $Root 'secrets'
