@@ -3598,7 +3598,7 @@ const pick=document.createElement('span');pick.className='pick';for(const [e,t] 
 async function toggleRx(id,emoji,mine){try{if(mine)await api('api/board/reactions/'+id+'?emoji='+encodeURIComponent(emoji),{method:'DELETE'});else await api('api/board/reactions',{method:'POST',body:JSON.stringify({post_id:id,emoji})});await refreshRx(id,id)}catch(e){alert('できません: '+e.message)}}
 async function refreshRx(a,b){if(a===null||!b)return;try{const j=await api('api/board/reactions?from='+a+'&to='+b);const m=new Map(j.reactions.map(x=>[x.post_id,x.reactions]));for(const box of document.querySelectorAll('.rx')){const id=+box.dataset.id;if(id<a||id>b)continue;const nb=rxEl({id,reactions:m.get(id)||[]});box.replaceWith(nb)}}catch(e){}}
 let replyTo=null;
-let exSeq=0;function endSearch(){exSeq++;$('#exmore').hidden=true}
+let exSeq=0,sfSeq=0;function endSearch(){exSeq++;$('#exmore').hidden=true}
 function showExtra(title,posts){endSearch();$('#extitle').textContent=title;$('#exlist').replaceChildren(...posts.map(el));$('#extra').hidden=false;scrollTo(0,0)}
 async function showThread(id){try{const j=await api('api/board/thread/'+id);showExtra('スレッド(#'+j.root_id+' から '+j.posts.length+' 件)',j.posts);const dep=new Map();for(const p of j.posts){const k=p.reply_to&&dep.has(p.reply_to)?dep.get(p.reply_to)+1:0;dep.set(p.id,k);const x=$('#exlist .post[data-id="'+p.id+'"]');if(x){if(k){x.classList.add('tp');x.style.marginLeft=Math.min(k,6)*14+'px'}if(p.id===id)x.classList.add('me')}}}catch(e){alert('読めません: '+e.message)}}
 async function togglePin(p){try{if(p.pinned){await api('api/board/pins/'+p.id,{method:'DELETE'})}else{const note=prompt('#'+p.id+' をピン留めします。一言(任意)','');if(note===null)return;await api('api/board/pins',{method:'POST',body:JSON.stringify(note?{post_id:p.id,note}:{post_id:p.id})})}p.pinned=!p.pinned;loadPins();alert(p.pinned?'ピン留めしました':'外しました')}catch(e){alert('できません: '+e.message)}}
@@ -3641,7 +3641,7 @@ if(fl.length>10){alert('ファイルは10個まで');return}const ids=[];try{for
 if(!body.trim())body='📎 '+fl.map(f=>f.name).join(', ');const pb={body};if(ids.length)pb.files=ids;if(replyTo)pb.reply_to=replyTo;if($('#imp').checked)pb.important=true;await api('api/board',{method:'POST',body:JSON.stringify(pb)});$('#body').value='';$('#imp').checked=false;$('#file').value='';replyTo=null;$('#replybox').hidden=true;stick=true;if(hi<latest)await jumpLatest();else{await poll();toInput()}}catch(x){alert('投稿できません: '+x.message)}};
 $('#older').onclick=older;$('#toall').onclick=()=>insText('@all');$('#status').onclick=()=>{if(hi<latest)jumpLatest()};$('#replycancel').onclick=()=>{replyTo=null;$('#replybox').hidden=true};$('#exclose').onclick=()=>{endSearch();$('#extra').hidden=true};
 $('#sf').onsubmit=async e=>{e.preventDefault();const u=new URLSearchParams();for(const[k,s]of[['q','#sq'],['author','#sa'],['from','#sfrom'],['to','#sto']]){const v=$(s).value.trim();if(v)u.set(k,v)}if(![...u.keys()].length)return;u.set('limit','100');
-const at=++exSeq;try{const j=await api('api/board/search?'+u);if(at===exSeq)showFound(u,j)}catch(x){alert('探せません: '+x.message)}};
+const at=++sfSeq,ex=exSeq;try{const j=await api('api/board/search?'+u);if(at===sfSeq&&ex===exSeq)showFound(u,j)}catch(x){if(at===sfSeq)alert('探せません: '+x.message)}};
 // 続きは、探した時の条件(u)のまま、最後に出した番号より前を取る。途中で欄を書き換えても、新しい投稿が増えても、抜けや重なりは出ない
 function showFound(u,j){showExtra('',j.posts);const at=exSeq,b=$('#exmore');let n=j.posts.length,before=j.next_before;
 const label=()=>{$('#extitle').textContent='探した結果 '+n+' 件'+(before?'(まだあります)':'');b.hidden=!before;b.disabled=false};label();
