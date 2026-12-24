@@ -919,6 +919,28 @@ test("search: Japanese words over 16 chars (D1 LIKE pattern limit)", async () =>
   }
 });
 
+test("search: following next_before keeps the conditions, with no gap or overlap", async () => {
+  const { env, tokens } = await setup();
+  const add = (author, body, at) => env.DB.raw.prepare("INSERT INTO posts(author, created_at, body, mentions) VALUES (?,?,?,'[]')").run(author, at, body);
+  for (let i = 0; i < 700; i++) add(i % 2 ? "alice" : "bob", i % 3 ? "探す語" : "別の話", i < 600 ? "2026-12-12T00:00:00.000Z" : "2026-12-14T00:00:00.000Z");
+  const cond = "q=" + encodeURIComponent("探す語") + "&author=alice&from=2026-12-11&to=2026-12-13&limit=60";
+  const want = env.DB.raw.prepare("SELECT id FROM posts WHERE author='alice' AND body='探す語' AND created_at<'2026-12-13' ORDER BY id DESC").all().map((r) => r.id);
+  const got = [];
+  let before = null, pages = 0;
+  do {
+    const s = await call(env, "/board/search?" + cond + (before ? "&before=" + before : ""), { token: tokens.bob });
+    assert.equal(s.status, 200);
+    got.push(...s.j.posts.map((p) => p.id));
+    before = s.j.next_before;
+    assert.equal(s.j.has_more, before !== null);
+    add("alice", "探す語", "2026-12-12T12:00:00.000Z"); // 途中で条件に合う投稿が増えても、続きはずれない
+    pages++;
+  } while (before);
+  assert.equal(want.length, 200);
+  assert.equal(pages, 4);
+  assert.deepEqual(got, want);
+});
+
 test("search and pins: extras match the list, in a fixed number of D1 calls", async () => {
   const { env, tokens } = await setup();
   const db = env.DB.raw;
