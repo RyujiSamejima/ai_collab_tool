@@ -142,7 +142,7 @@ function loadLedger() {
   if (hist.some((e) => e.high_water > led.high_water || e.deleted.some((f) => !del.has(f.id))) || (last && Date.parse(led.updated_at) < genTime(last))) throw new LedgerProblem("台帳が履歴か世代より古い物です(ledger rebuild で作り直してください)");
   return led;
 }
-function updateLedger(old, highWater, files, final = false) {
+function updateLedger(old, highWater, files, stopped = null) {
   const first = !old;
   old = old || EMPTY;
   if (highWater < old.high_water) throw new Fail(`投稿番号が台帳より戻っています(台帳 ${old.high_water}、本番 ${highWater})`);
@@ -153,7 +153,7 @@ function updateLedger(old, highWater, files, final = false) {
   const add = (f) => { if (!del.has(f.id)) { del.set(f.id, f); added.push(f); } };
   for (const f of files) if (f.deleted_at) add({ id: f.id, deleted_at: f.deleted_at, deleted_by: f.deleted_by });
   for (const id of old.known) if (!cur.has(id)) add({ id, deleted_at: at, deleted_by: null }); // 投稿に付く前に消えた物は行ごと無くなる
-  const led = { updated_at: at, high_water: highWater, known: [...cur].sort(), deleted_files: [...del.values()], ...(final ? { final_at: at } : {}) };
+  const led = { updated_at: at, high_water: highWater, known: [...cur].sort(), deleted_files: [...del.values()], ...(stopped ? { final_at: at, stopped } : {}) };
   if (first || highWater !== old.high_water || added.length) appendFileSync(P.history, JSON.stringify({ at, high_water: highWater, deleted: added }) + "\n");
   put(P.ledger, JSON.stringify(led));
   return led;
@@ -171,11 +171,25 @@ function rebuildBase() {
   }
   return { skipped, old: { high_water: base.high_water, known: [...base.known], deleted_files: [...base.deleted.values()] } };
 }
+// 本番が止まったままかを見分ける値。どの DB の物かも入れる。1文なので同じ時点で揃う
+async function stoppedMark() {
+  const [rows] = await d1("SELECT (SELECT seq FROM sqlite_sequence WHERE name='posts') AS seq, (SELECT count(*) FROM files) AS files, (SELECT count(*) FROM files WHERE deleted_at IS NOT NULL) AS deleted, (SELECT count(*) FROM notes) AS notes, (SELECT coalesce(sum(rev),0) FROM notes) AS revs, (SELECT count(*) FROM reactions) AS reactions, (SELECT count(*) FROM pins) AS pins");
+  return sha(E.D1_ID + JSON.stringify(rows[0]));
+}
+// full で取り出す直前に、最後の台帳を取った時から本番が動いていないことを確かめる。動いていたら最後の扱いを取り消す
+async function assertStillStopped(led) {
+  need("CF_ACCOUNT_ID", "CF_D1_TOKEN", "D1_ID");
+  if (await stoppedMark() === led.stopped) return;
+  const { final_at, stopped, ...rest } = led;
+  put(P.ledger, JSON.stringify(rest));
+  throw new Fail("最後の台帳を取った後に本番が動いています。最後の扱いを取り消しました(書き込みを止めて ledger final からやり直してください)");
+}
 async function ledgerOnly(mode) {
   if (mode && mode !== "final" && mode !== "rebuild") throw new Fail("使い方: ledger [final | rebuild]");
   need("CF_ACCOUNT_ID", "CF_D1_TOKEN", "D1_ID");
   let old, skipped = 0;
   if (mode === "rebuild") { key(); ({ old, skipped } = rebuildBase()); } else old = loadLedger();
+  const stopped = mode === "final" ? await stoppedMark() : null; // 先に取る(この後に動けば、取り出す時に食い違う)
   // 1文で読む(番号と添付の一覧が同じ時点になる)
   const [rows] = await d1("SELECT s.seq, f.id, f.deleted_at, f.deleted_by FROM sqlite_sequence s LEFT JOIN files f ON 1=1 WHERE s.name='posts'");
   if (!rows.length) throw new Fail("投稿番号を読めません");
@@ -186,7 +200,7 @@ async function ledgerOnly(mode) {
     for (const p of [P.history, P.ledger]) if (existsSync(p)) renameSync(p, p + tag); // 前の物は消さずに横へ置く
     put(P.history, JSON.stringify({ at: nowIso(), high_water: old.high_water, deleted: old.deleted_files }) + "\n");
   }
-  const led = updateLedger(old, seq, rows.filter((r) => r.id), mode === "final");
+  const led = updateLedger(old, seq, rows.filter((r) => r.id), stopped);
   console.log(`台帳 ${led.updated_at} 最大の番号 ${led.high_water} 消した添付 ${led.deleted_files.length}${skipped ? ` 開けなかった世代 ${skipped}` : ""}${led.final_at ? " 最後の台帳" : ""}`);
 }
 
@@ -205,7 +219,7 @@ function sanitizeSql(led) {
 const LOCKED = ["posts", "files", "file_uploads", "notes", "note_revs", "reactions", "pins"];
 function lockSql() {
   const sql = [`UPDATE files SET deleted_at = ${lit(nowIso())} WHERE deleted_at IS NULL;`];
-  for (const t of LOCKED) for (const op of ["INSERT", "UPDATE"]) sql.push(`CREATE TRIGGER restore_lock_${t}_${op.toLowerCase()} BEFORE ${op} ON ${t} BEGIN SELECT RAISE(ABORT, 'restored_read_only'); END;`);
+  for (const t of LOCKED) for (const op of ["INSERT", "UPDATE", "DELETE"]) sql.push(`CREATE TRIGGER restore_lock_${t}_${op.toLowerCase()} BEFORE ${op} ON ${t} BEGIN SELECT RAISE(ABORT, 'restored_read_only'); END;`);
   return sql.join("\n") + "\n";
 }
 function readGen(dir, name) {
@@ -257,6 +271,7 @@ function verifyGen(dir, name, led) {
   const good = (l) => l.every((c) => c[1]);
   return { intact: good(checks), ok: good(checks) && good(restore), checks, restore, man, live: live.length };
 }
+const gapText = (man, led) => `この世代の時刻(UTC) ${man.taken_at} / 世代の最後の投稿 ${man.max_post_id} / 台帳の最大の番号 ${led ? led.high_water : "不明"}${led ? (led.high_water > man.max_post_id ? `。${man.max_post_id + 1}〜${led.high_water} の投稿は、この世代に入っていません` : "") : ""}。世代の時刻より後のメモやリアクションの変更も入っていません`;
 const failed = (l) => l.filter((c) => !c[1]).map((c) => c[0]).join("、");
 
 // ---- 1世代取る
@@ -354,7 +369,8 @@ try {
     for (const [l, ok] of [...v.checks, ...v.restore]) console.log(ok ? "合格  " : "不合格", l);
     console.log(`${g} 投稿 ${v.man.counts.posts} 添付 ${v.live}`);
     console.log(`世代の整合: ${v.intact ? "合格" : "不合格"}`);
-    console.log(`復旧の可否: ${!v.intact ? "不可" : !led ? `読み取り専用・添付なしだけ(${problem})` : !v.ok ? "不可" : led.final_at ? "全部戻せる(最後の台帳あり)" : "読み取り専用・添付なしだけ(最後の台帳ではない)"}`);
+    console.log(`復旧の可否: ${!v.intact ? "不可" : !led ? `読み取り専用・添付なしだけ(${problem})` : !v.ok ? "不可" : led.final_at ? "full の候補(取り出す時に、本番が止まったままかを確かめる)" : "読み取り専用・添付なしだけ(最後の台帳ではない)"}`);
+    console.log(gapText(v.man, led));
     if (!v.ok) throw new Fail("検査が不合格: " + failed([...v.checks, ...v.restore]));
   } else if (cmd === "extract") {
     const full = a3 === "full";
@@ -364,6 +380,7 @@ try {
     if (full && !(led && led.final_at)) throw new Fail("最後の台帳ではないので、full では取り出せません(本番の書き込みを止めて ledger final)");
     const v = verifyGen(join(P.gen, a1), a1, led);
     if (!(led ? v.ok : v.intact)) throw new Fail("検査が不合格なので取り出しません: " + failed([...v.checks, ...v.restore]));
+    if (full) await assertStillStopped(led);
     mkdirSync(a2, { recursive: true });
     if (readdirSync(a2).length) throw new Fail("取り出し先が空ではありません");
     const { man, sql } = readGen(join(P.gen, a1), a1);
@@ -375,6 +392,7 @@ try {
       for (const f of man.files) if (!gone.has(f.id)) writeFileSync(join(a2, "files", f.id), open("blob/" + f.id, readFileSync(join(P.blob, f.id + ".enc"))));
     }
     console.log(`取り出しました(${full ? "全部" : "読み取り専用・添付なし"})。sanitize.sql を流すまで Worker につながないでください。使い終わったら消してください`);
+    console.log(gapText(man, led));
   } else throw new Fail("使い方: backup | ledger [final | rebuild] | verify [世代] | extract <世代> <フォルダ> [full]");
 } catch (e) {
   const msg = e instanceof Fail ? e.message : `想定外の誤り(${e && e.name})`;

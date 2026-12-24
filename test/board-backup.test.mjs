@@ -12,6 +12,8 @@ for(let i=1;i<=300;i++)db.prepare("INSERT INTO posts(author,created_at,body,ment
 const env={DB,FILES};const api=async(m,p,b,u="a",ct="application/json")=>{const r=await handle(new Request("https://x"+p,{method:m,headers:{authorization:"Bearer "+tk[u],"cf-connecting-ip":"1.1.1.1","content-type":ct},body:b}),env);return {s:r.status,j:await r.json().catch(()=>null)}};
 const up=async(c,post)=>{const f=(await api("POST","/board/files?name=n.txt",c,"a","text/plain")).j;if(post)await api("POST","/board",JSON.stringify({body:"f",files:[f.id]}));return f.id};
 const f1=await up("one",1),f2=await up("two",1),f3=await up("loose",0);await api("PUT","/board/notes/start",JSON.stringify({base_rev:0,type:"Guide",title:"T",description:"d",body:"v1"}));await api("PUT","/board/notes/start",JSON.stringify({base_rev:1,body:"v2"}));
+db.prepare("INSERT INTO reactions VALUES(1,'tool','👀',?)").run(t);{const c=db.prepare("SELECT name FROM pragma_table_info('pins') WHERE \"notnull\"=1 OR pk=1").all().map(x=>x.name);db.prepare(`INSERT INTO pins(${c}) VALUES(${c.map(()=>"?")})`).run(...c.map(x=>x==="post_id"?1:x==="pinned_by"?"a":t))}
+const UNDO=[["DELETE","/board/pins/1"],["DELETE","/board/reactions/1?emoji="+encodeURIComponent("👀")]];
 let race=0,corrupt=false,down=false,cfReq=0;
 srv=http.createServer(async(q,s)=>{const c=[];for await(const x of q)c.push(x);const b=Buffer.concat(c);
  if(q.url.startsWith("/cf/")){cfReq++;if(down){s.writeHead(503);return s.end()}if(q.headers.authorization!=="Bearer cf"){s.writeHead(403);return s.end()}
@@ -39,8 +41,13 @@ r=await run(["extract",g1,join(W,"full0"),"full"]);ok("最後の台帳でない�
 r=await run(["extract",g1,join(W,"ro")]);ok("既定は読み取り専用・添付なし",r.c===0&&!existsSync(join(W,"ro/files")),r.o);
 {const D=restore(join(W,"ro"));let q=await me(D,"old-admin@example.test");ok("復元後: 昔の管理者は入れない",q.s===401,JSON.stringify(q));ok("復元後: 昔のトークンは 401",await call(D,"GET","/board",undefined,tk.a)===401);
  const n=allow(D);q=await me(D,"new-admin@example.test");ok("許可リストから戻した人は入れる",q.s===200&&q.j.is_admin===true,JSON.stringify(q));ok("読める",await call(D,"GET","/board",undefined,n)===200);ok("添付は全部 410",await call(D,"GET","/board/files/"+f1,undefined,n)===410);
- const c=D.raw.prepare("SELECT count(*) n FROM posts").get().n;await call(D,"POST","/board",'{"body":"x"}',n).catch(()=>0);ok("投稿は入らない",D.raw.prepare("SELECT count(*) n FROM posts").get().n===c)}
-r=await run(["ledger","final"]);ok("最後の台帳",r.c===0&&/最後の台帳/.test(r.o),r.o);r=await run(["verify",g1]);ok("全部戻せる",r.c===0&&/復旧の可否: 全部戻せる/.test(r.o),r.o);
+ const c=D.raw.prepare("SELECT count(*) n FROM posts").get().n;await call(D,"POST","/board",'{"body":"x"}',n).catch(()=>0);ok("投稿は入らない",D.raw.prepare("SELECT count(*) n FROM posts").get().n===c);
+ const pr=()=>JSON.stringify([D.raw.prepare("SELECT * FROM pins").all(),D.raw.prepare("SELECT * FROM reactions").all()]),p0=pr();ok("前提: ピンとリアクションが写しにある",D.raw.prepare("SELECT (SELECT count(*) FROM pins WHERE post_id=1)+(SELECT count(*) FROM reactions WHERE post_id=1 AND participant='tool') n").get().n===2);
+ for(const [m,p,b] of UNDO){const z=await call(D,m,p,b,n).catch(e=>/restored_read_only/.test(e.message)?500:0);ok(`読み取り専用: ${m} ${p} は失敗し、変わらない`,z>=500&&pr()===p0,String(z))}}
+r=await run(["ledger","final"]);ok("最後の台帳",r.c===0&&/最後の台帳/.test(r.o),r.o);r=await run(["verify",g1]);ok("全部戻せる",r.c===0&&/復旧の可否: full の候補/.test(r.o)&&/世代の最後の投稿 302 \/ 台帳の最大の番号 302/.test(r.o),r.o);
+down=true;r=await run(["extract",g1,join(W,"no"),"full"]);down=false;ok("本番を読めない時は full を断る",r.c===1&&!existsSync(join(W,"no")),r.o);
+db.prepare("INSERT INTO reactions VALUES(5,'a','👀',?)").run(t);r=await run(["extract",g1,join(W,"no"),"full"]);ok("最後の台帳の後に本番が動いたら full を断り、取り消す",r.c===1&&/本番が動いて/.test(r.o)&&!existsSync(join(W,"no"))&&!JSON.parse(readFileSync(R+"/ledger.json")).final_at,r.o);r=await run(["extract",g1,join(W,"no"),"full"]);ok("取り消した後も断る",r.c===1&&/最後の台帳ではない/.test(r.o),r.o);
+r=await run(["ledger","final"]);ok("取り直し",r.c===0,r.o);r=await run(["ledger"]);ok("次の普通の台帳で最後の扱いは消える",r.c===0&&!JSON.parse(readFileSync(R+"/ledger.json")).final_at,r.o);r=await run(["ledger","final"]);
 r=await run(["extract",g1,join(W,"x"),"full"]);ok("取り出し",r.c===0,r.o);const xd=join(W,"x");
 {const D=restore(xd),x=D.raw;ok("取り出した物: 消した添付を含まない・全表一致",readdirSync(xd+"/files").join()===f1&&JSON.stringify(x.prepare("SELECT * FROM posts").all())===JSON.stringify(db.prepare("SELECT * FROM posts WHERE id<=302").all())&&x.prepare("SELECT count(*) n FROM tokens").get().n===0);
  ok("full でも昔の管理者は入れない",(await me(D,"old-admin@example.test")).s===401);const n=allow(D);ok("生きた添付は出る・消した添付は 410・投稿できる",await call(D,"GET","/board/files/"+f1,undefined,n)===200&&await call(D,"GET","/board/files/"+f2,undefined,n)===410&&await call(D,"POST","/board",'{"body":"x"}',n)===201)}
@@ -53,10 +60,10 @@ for(const [what,make,re] of [["欠落",()=>rmSync(LP),/台帳がありません/
 rmSync(LP);rmSync(HP);r=await run(["ledger","rebuild"]);L=JSON.parse(readFileSync(LP));ok("作り直し: 消した添付を両方拾う",r.c===0&&[f2,f3].every(f=>L.deleted_files.some(x=>x.id===f))&&L.high_water===302&&!L.final_at,r.o);
 r=await run(["verify"]);ok("作り直した後は合格",r.c===0,r.o);
 // 外からの見張り
-const CK=here("../tools/board-backup/check-status.mjs");const look=(x={})=>new Promise(z=>{const p=spawn("node",[CK],{env:{PATH:process.env.PATH,BOARD_BASE:base+"/board",BOARD_TOKEN:tk.tool,...x}});let o="";p.stdout.on("data",d=>o+=d);p.on("close",c=>z({c,o:o.trim()}))});
+const CK=here("../tools/board-backup/check-status.mjs");const look=(x={},a=[])=>new Promise(z=>{const p=spawn("node",[CK,...a],{env:{PATH:process.env.PATH,BOARD_BASE:base+"/board",BOARD_TOKEN:tk.tool,...x}});let o="";p.stdout.on("data",d=>o+=d);p.on("close",c=>z({c,o:o.trim()}))});
 r=await look();ok("見張り: 正常",r.c===0,r.o);r=await look({BOARD_TOKEN:"bad"});ok("見張り: 読めない",r.c===1&&/HTTP 401/.test(r.o),r.o);r=await look({BOARD_BASE:"http://127.0.0.1:1/board"});ok("見張り: 掲示板の停止",r.c===1&&/つながりません/.test(r.o),r.o);
 const nb=db.prepare("SELECT body FROM notes WHERE path='ops/board-backup-status'").get().body,setNote=b=>db.prepare("UPDATE notes SET body=? WHERE path='ops/board-backup-status'").run(b);
-setNote(nb.replace(/UTC\): \S+/,"UTC): "+new Date(Date.now()-25*3600e3).toISOString()));r=await look();ok("見張り: 25時間前は異常",r.c===1&&/25\.0時間前/.test(r.o),r.o);setNote("x");r=await look();ok("見張り: 時刻なし",r.c===1&&/時刻を読めません/.test(r.o),r.o);setNote(nb);
+setNote(nb.replace(/UTC\): \S+/,"UTC): "+new Date(Date.now()-25*3600e3).toISOString()));r=await look();ok("見張り: 25時間前は異常",r.c===1&&/^異常.*25\.0時間前/.test(r.o),r.o);setNote(nb.replace(/UTC\): \S+/,"UTC): "+new Date(Date.now()-15*3600e3).toISOString()));r=await look();ok("見張り: 15時間前は予定超過",r.c===1&&/^予定超過/.test(r.o),r.o);setNote(nb);r=await look({},["--pretend-hours","25"]);ok("見張り: 知らせの試験",r.c===1&&/^【試験】異常/.test(r.o),r.o);setNote("x");r=await look();ok("見張り: 時刻なし",r.c===1&&/時刻を読めません/.test(r.o),r.o);setNote(nb);
 await wait(1100);const f4=await up("four",1);corrupt=true;const g0=readdirSync(R+"/gen").length;r=await run(["backup"]);corrupt=false;ok("添付が壊れて届く→失敗・世代は残る",r.c===1&&readdirSync(R+"/gen").length===g0,r.o);
 const post=db.prepare("SELECT author,body,mentions FROM posts ORDER BY id DESC LIMIT 1").get();ok("失敗の投稿",post.author==="backup"&&post.mentions==='["tool"]',JSON.stringify(post));
 const cnt=()=>db.prepare("SELECT count(*) n FROM posts WHERE author='backup'").get().n;const c1=cnt();down=true;r=await run(["backup"]);down=false;ok("D1 が落ちている→失敗、投稿は1日1回",r.c===1&&cnt()===c1,r.o);
