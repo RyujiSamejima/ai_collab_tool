@@ -843,9 +843,26 @@ test("files: download URL from MCP (5 min, reusable, no token), REST too", async
   const MP4 = new Uint8Array(64);
   MP4.set([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
   const f = (await upload(env, tokens.alice, MP4, "video/mp4", "動画.mp4")).j;
-  // board_file_get は動画を断り、取り口を案内する
-  const g = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_get", arguments: { id: f.id } } })).j.result;
-  assert.match(g.content[0].text, /board_file_download_url/);
+  // board_file_get も、動画と 4 MiB 超にはエラーでなく取り口を返す。ログに URL は出ない
+  const big = new Uint8Array(4 * 1024 * 1024 + 1).fill(0x61);
+  const t = (await upload(env, tokens.alice, big, "text/plain", "big.txt")).j;
+  const lines = [];
+  const orig = console.log;
+  console.log = (...a) => lines.push(a.join(" "));
+  try {
+    for (const [id, bytes] of [[f.id, MP4], [t.id, big]]) {
+      const g = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_get", arguments: { id } } })).j.result;
+      assert.ok(!g.isError);
+      assert.equal(g.structuredContent.id, id);
+      const r = await raw(g.structuredContent.url);
+      assert.equal(r.status, 200);
+      assert.deepEqual(new Uint8Array(await r.arrayBuffer()), bytes);
+    }
+  } finally {
+    console.log = orig;
+  }
+  assert.ok(lines.some((l) => l.includes("download_issued")));
+  assert.ok(!lines.some((l) => l.includes("dl_")));
   // 置いた人でなくても、読める参加者なら出せる
   const d = (await ask(tokens.bob, f.id)).structuredContent;
   assert.match(d.url, /^https:\/\/[^/]+\/download\/dl_[A-Za-z0-9_-]{43}$/);
@@ -1269,14 +1286,14 @@ test("files: audio and video (types, sizes, Range, MCP)", async () => {
   assert.equal(tail.headers.get("content-range"), `bytes ${MP4.length - 2}-${MP4.length - 1}/${MP4.length}`);
   const out = await handle(req(`/board/files/${v.j.id}`, { token: tokens.dave, headers: { range: "bytes=999-" } }), env);
   assert.equal(out.status, 416);
-  // MCP: 音声は audio、動画は断って REST を案内
+  // MCP: 音声は audio、動画は取り口
   const a = await upload(env, tokens.alice, MP3, "audio/mpeg", "voice.mp3");
   const ga = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_get", arguments: { id: a.j.id } } })).j.result;
   assert.equal(ga.content[1].type, "audio");
   assert.equal(ga.content[1].mimeType, "audio/mpeg");
   const gv = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_file_get", arguments: { id: v.j.id } } })).j.result;
-  assert.equal(gv.isError, true);
-  assert.match(gv.content[0].text, /REST GET \/board\/files\//);
+  assert.ok(!gv.isError);
+  assert.match(gv.structuredContent.url, /\/download\/dl_/);
 });
 
 // ---------------------------------------------------------------- MCP のイベント(2026-07-28)
