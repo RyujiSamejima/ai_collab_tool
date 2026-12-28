@@ -395,7 +395,7 @@ test("mcp: initialize, notification 202, tools/list, ping, unknown method", asyn
   assert.equal(n.status, 202);
   assert.equal(n.text, "");
   const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
-  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_set_relay", "board_relays", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
+  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_set_relay", "board_relays", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_file_download_url", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
   const p = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: "x", method: "ping" });
   assert.deepEqual(p.j, { jsonrpc: "2.0", id: "x", result: {} });
   const u = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "resources/list" });
@@ -834,6 +834,68 @@ test("files: upload URL from MCP (one-time, 5 min, no token), REST too", async (
   for (let i = 0; i < 20; i++) await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 10 + i, method: "tools/call", params: { name: "board_file_upload_url", arguments: { name: "y.txt", type: "text/plain" } } });
   const over = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "board_file_upload_url", arguments: { name: "y.txt", type: "text/plain" } } });
   assert.equal(over.j.result.isError, true);
+});
+
+test("files: download URL from MCP (5 min, reusable, no token), REST too", async () => {
+  const { env, tokens } = await setup();
+  const raw = (url, method = "GET", headers = {}) => handle(new Request(url, { method, headers: { "cf-connecting-ip": "192.0.2.9", ...headers } }), env);
+  const ask = async (token, id) => (await rpc(env, token, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_download_url", arguments: { id } } })).j.result;
+  const MP4 = new Uint8Array(64);
+  MP4.set([0, 0, 0, 0x20, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d]);
+  const f = (await upload(env, tokens.alice, MP4, "video/mp4", "動画.mp4")).j;
+  // board_file_get は動画を断り、取り口を案内する
+  const g = (await rpc(env, tokens.bob, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_file_get", arguments: { id: f.id } } })).j.result;
+  assert.match(g.content[0].text, /board_file_download_url/);
+  // 置いた人でなくても、読める参加者なら出せる
+  const d = (await ask(tokens.bob, f.id)).structuredContent;
+  assert.match(d.url, /^https:\/\/[^/]+\/download\/dl_[A-Za-z0-9_-]{43}$/);
+  assert.equal(d.name, "動画.mp4");
+  assert.equal(d.size, MP4.length);
+  const left = Date.parse(d.expires_at) - Date.now();
+  assert.ok(left > 4 * 60_000 && left <= 5 * 60_000);
+  // DB に URL の値は残らない
+  assert.equal(JSON.stringify(env.DB.raw.prepare("SELECT * FROM file_downloads").all()).includes(d.url.split("/download/")[1]), false);
+  // トークンなしで、期限内は何度でも。写しは残させない
+  for (let i = 0; i < 2; i++) {
+    const r = await raw(d.url);
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get("content-type"), "video/mp4");
+    assert.equal(r.headers.get("cache-control"), "private, no-store");
+    assert.deepEqual(new Uint8Array(await r.arrayBuffer()), MP4);
+  }
+  const part = await raw(d.url, "GET", { range: "bytes=4-7" });
+  assert.equal(part.status, 206);
+  assert.deepEqual(new Uint8Array(await part.arrayBuffer()), MP4.subarray(4, 8));
+  assert.equal((await raw(d.url, "HEAD")).status, 200);
+  assert.equal((await raw(d.url, "PUT")).status, 405);
+  assert.equal((await raw(d.url, "DELETE")).status, 405);
+  // 知らない値・上げ口との取り違え・id の直打ちは通らない
+  assert.equal((await raw(ORIGIN + "/download/dl_" + "A".repeat(43))).status, 404);
+  assert.equal((await raw(ORIGIN + "/download/" + f.id)).status, 404);
+  assert.equal((await raw(d.url.replace("/download/", "/upload/"), "PUT")).status, 404);
+  // 出した参加者を止めたら、期限内でも渡さない
+  env.DB.raw.prepare("UPDATE participants SET active = 0 WHERE id = 'bob'").run();
+  assert.equal((await raw(d.url)).status, 403);
+  env.DB.raw.prepare("UPDATE participants SET active = 1 WHERE id = 'bob'").run();
+  // 期限切れ
+  env.DB.raw.prepare("UPDATE file_downloads SET expires_at = ?").run(new Date(Date.now() - 1000).toISOString());
+  assert.equal((await raw(d.url)).status, 410);
+  // REST からも。トークンなしでは出せない
+  const path = `/board/files/${f.id}/download-url`;
+  assert.equal((await call(env, path, { method: "POST" })).status, 401);
+  const rr = await call(env, path, { token: tokens.dave, method: "POST" });
+  assert.equal(rr.status, 201);
+  assert.equal((await raw(rr.j.url)).status, 200);
+  // 期限内の取り口は1人20まで
+  for (let i = 0; i < 20; i++) assert.ok(!(await ask(tokens.alice, f.id)).isError);
+  assert.equal((await ask(tokens.alice, f.id)).isError, true);
+  // ファイルを消したら、出してある取り口も使えず、新しくも出せない
+  const post = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_post", arguments: { body: "動画", files: [f.id] } } });
+  assert.equal(post.j.result.structuredContent.files[0].id, f.id);
+  assert.equal((await call(env, `/board/files/${f.id}`, { token: tokens.alice, method: "DELETE" })).status, 200);
+  assert.equal((await raw(rr.j.url)).status, 410);
+  assert.equal((await ask(tokens.dave, f.id)).isError, true);
+  assert.equal((await ask(tokens.dave, "f_" + "x".repeat(22))).isError, true);
 });
 
 test("files: unattached files are cleaned after 24h; per-day limit", async () => {
