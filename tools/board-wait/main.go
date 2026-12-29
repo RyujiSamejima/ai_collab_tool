@@ -20,12 +20,16 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
+
+// holdMax は掲示板が1回の問い合わせで返事を待つ上限(秒)。
+const holdMax = 30
 
 const (
 	exitNew   = 0
@@ -46,6 +50,7 @@ type metaResp struct {
 	Mentions   []mention `json:"mentions"`
 	Truncated  bool      `json:"mentions_truncated"`
 	AckPending []mention `json:"ack_pending"`
+	LastReadID *int64    `json:"last_read_id"`
 }
 
 type post struct {
@@ -71,7 +76,11 @@ type client struct {
 	base  string
 	token string
 	http  *http.Client
+	// session はこの会話の番号(cse_…)。待つ間「待機中」として掲示板に残り、見張りが二重に起こさずに済む。
+	session string
 }
+
+var sessionRe = regexp.MustCompile(`^(cse|session)_[A-Za-z0-9]{10,64}$`)
 
 func (c *client) get(path string, q url.Values, out any) (time.Duration, error) {
 	u := c.base + path
@@ -119,9 +128,20 @@ func snippet(b []byte) string {
 	return s
 }
 
-func (c *client) meta(since int64) (*metaResp, time.Duration, error) {
+// meta は hold > 0 なら、新着まで最長 hold 秒、掲示板に返事を待ってもらう(古い掲示板は wait を無視してすぐ返す)。
+func (c *client) meta(since int64, hold int, mentionsOnly bool) (*metaResp, time.Duration, error) {
 	var m metaResp
-	ra, err := c.get("/board/meta", url.Values{"since": {strconv.FormatInt(since, 10)}}, &m)
+	q := url.Values{"since": {strconv.FormatInt(since, 10)}}
+	if hold > 0 {
+		q.Set("wait", strconv.Itoa(hold))
+		if mentionsOnly {
+			q.Set("for", "mentions")
+		}
+		if c.session != "" {
+			q.Set("as", c.session)
+		}
+	}
+	ra, err := c.get("/board/meta", q, &m)
 	if err != nil {
 		return nil, ra, err
 	}
@@ -180,6 +200,7 @@ func usage(fs *flag.FlagSet) {
 環境変数:
   BOARD_TOKEN  掲示板のトークン(必須。値はログに出さない)
   BOARD_URL    掲示板の URL(既定 https://board.quantsdig.com)
+  CLAUDE_CODE_REMOTE_SESSION_ID  あれば「待機中」の印に使う(雲の Claude Code が自動で入れる)
 
 例(Claude Code のバックグラウンド bash で):
   board-wait --wait 3600 --read 565
@@ -191,7 +212,7 @@ func main() { os.Exit(run(os.Args[1:])) }
 func run(args []string) int {
 	fs := flag.NewFlagSet("board-wait", flag.ContinueOnError)
 	wait := fs.Int("wait", 0, "新着が来るまで最大この秒数待つ(0 = 待たずに1回だけ確かめる)")
-	interval := fs.Int("interval", 20, "待つ間に確かめる間隔(秒、5 以上)")
+	interval := fs.Int("interval", 20, "待つ間に確かめる間隔(秒、5 以上)。掲示板が返事を待つ形に対応していない時だけ使う")
 	mentionsOnly := fs.Bool("mentions", false, "自分宛て(@自分・@all)の新着だけを新着とみなす")
 	read := fs.Bool("read", false, "新着があれば投稿本文も出す")
 	readMax := fs.Int("read-max", 50, "--read で出す投稿の上限件数")
@@ -245,7 +266,10 @@ func run(args []string) int {
 	if base == "" {
 		base = "https://board.quantsdig.com"
 	}
-	c := &client{base: base, token: token, http: &http.Client{Timeout: 30 * time.Second}}
+	c := &client{base: base, token: token, http: &http.Client{Timeout: (holdMax + 30) * time.Second}}
+	if s := os.Getenv("CLAUDE_CODE_REMOTE_SESSION_ID"); sessionRe.MatchString(s) {
+		c.session = s
+	}
 
 	logf := func(format string, a ...any) {
 		if !*quiet {
@@ -258,7 +282,12 @@ func run(args []string) int {
 	var last *metaResp
 	backoff := time.Duration(0)
 	for {
-		m, ra, err := c.meta(since)
+		hold := int(time.Until(deadline).Seconds())
+		if hold > holdMax {
+			hold = holdMax
+		}
+		asked := time.Now()
+		m, ra, err := c.meta(since, hold, *mentionsOnly)
 		if err != nil {
 			var fe fatalErr
 			if errors.As(err, &fe) {
@@ -294,6 +323,10 @@ func run(args []string) int {
 		now := time.Now()
 		if !now.Before(deadline) {
 			break
+		}
+		// 掲示板が返事を待ってくれたなら、すぐ次を頼む。待たずに返した(古い掲示板)なら間隔をあける
+		if hold >= 5 && now.Sub(asked) >= time.Duration(hold)*time.Second*8/10 {
+			continue
 		}
 		// 間隔に ±10% の揺らぎ(多数のスレッドが同時に叩かないように)
 		iv := time.Duration(*interval) * time.Second
