@@ -74,3 +74,25 @@ func TestServerErrorWithoutWait(t *testing.T) {
 		t.Fatalf("503: %d", c)
 	}
 }
+
+// 待つ時は、掲示板に渡す秒数・自分宛てだけの印・会話の番号を付ける。
+func TestHoldQuery(t *testing.T) {
+	var q string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q = r.URL.RawQuery
+		fmt.Fprint(w, `{"latest_id":10,"mentions":[]}`)
+	}))
+	defer s.Close()
+	c := &client{base: s.URL, token: "tkn", http: http.DefaultClient, session: "cse_01ABCDEFGHIJKLMNOP"}
+	for _, x := range []struct {
+		hold int
+		want string
+	}{{0, "since=10"}, {7, "as=cse_01ABCDEFGHIJKLMNOP&for=mentions&since=10&wait=7"}} {
+		if _, _, err := c.meta(10, x.hold, true); err != nil {
+			t.Fatal(err)
+		}
+		if q != x.want {
+			t.Fatalf("query %q, want %q", q, x.want)
+		}
+	}
+}

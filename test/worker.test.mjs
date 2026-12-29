@@ -123,7 +123,7 @@ test("meta: counts, direct vs all, own posts excluded", async () => {
   assert.equal(m.j.new_count, 4);
   assert.deepEqual(m.j.mentions.map((x) => [x.id, x.author, x.kind]), [[2, "alice", "direct"], [4, "dave", "all"]]);
   const m2 = await call(env, "/board/meta?since=4", { token: tokens.bob });
-  assert.deepEqual(m2.j, { latest_id: 4, new_count: 0, mentions: [], mentions_truncated: false, ack_pending: [] });
+  assert.deepEqual(m2.j, { latest_id: 4, new_count: 0, mentions: [], mentions_truncated: false, ack_pending: [], last_read_id: null });
   const m3 = await call(env, "/board/meta?since=2", { token: tokens.carol });
   assert.deepEqual(m3.j.mentions.map((x) => x.id), [3, 4]);
   // meta は本文を含まない
@@ -395,7 +395,7 @@ test("mcp: initialize, notification 202, tools/list, ping, unknown method", asyn
   assert.equal(n.status, 202);
   assert.equal(n.text, "");
   const l = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 3, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
-  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_set_relay", "board_relays", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_file_download_url", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
+  assert.deepEqual(l.j.result.tools.map((t) => t.name), ["board_whoami", "board_meta", "board_read", "board_post", "board_thread", "board_search", "board_receivers", "board_set_relay", "board_mark_read", "board_relays", "board_pins", "board_pin", "board_unpin", "board_react", "board_unreact", "board_file_put", "board_file_upload_url", "board_file_get", "board_file_download_url", "board_wait", "board_wait_task", "note_index", "note_get", "note_put", "note_log"]);
   const p = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: "x", method: "ping" });
   assert.deepEqual(p.j, { jsonrpc: "2.0", id: "x", result: {} });
   const u = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 4, method: "resources/list" });
@@ -1528,4 +1528,100 @@ test("important: ack pending/done by reaction or reply, meta ack_pending regardl
   assert.equal(r.j.result.isError, undefined);
   const mm = await rpc(env, tokens.alice, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "board_meta", arguments: { since: 0 } } });
   assert.equal(JSON.parse(mm.j.result.content[0].text).ack_pending.length, 1);
+});
+
+// ---------------------------------------------------------------- 返事の保留・待機中の記録・既読の位置
+const SES = "cse_01ABCDEFGHIJKLMNOP";
+const fast = async () => { const x = await setup(); x.env.HOLD_CHECK_MS = 20; return x; };
+const timed = async (p) => { const t = Date.now(); const r = await p; return { ...r, ms: Date.now() - t }; };
+const later = (ms, f) => new Promise((ok, ng) => setTimeout(() => f().then(ok, ng), ms));
+const say = (env, tokens, who, body) => call(env, "/board", { token: tokens[who], method: "POST", body: { body } });
+
+test("hold: returns at once when something is new, otherwise waits until the time is up", async () => {
+  const { env, tokens } = await fast();
+  await say(env, tokens, "alice", "1");
+  for (const p of ["/board/meta", "/board/watch"]) {
+    const a = await timed(call(env, `${p}?since=0&wait=5`, { token: tokens.bob }));
+    assert.equal(a.j.latest_id, 1); assert.ok(a.ms < 1000, `${p} ${a.ms}`);
+    const b = await timed(call(env, `${p}?since=1&wait=1`, { token: tokens.bob }));
+    assert.equal(b.status, 200); assert.ok(b.ms >= 950 && b.ms < 3000, `${p} ${b.ms}`);
+  }
+});
+
+test("hold: a new post ends it; for=mentions waits through posts to others", async () => {
+  const { env, tokens } = await fast();
+  const w = timed(call(env, "/board/watch?since=0&wait=5", { token: tokens.bob }));
+  const all = timed(call(env, "/board/meta?since=0&wait=5", { token: tokens.bob }));
+  const men = timed(call(env, "/board/meta?since=0&wait=5&for=mentions", { token: tokens.bob }));
+  await later(100, () => say(env, tokens, "alice", "宛名なし"));
+  await later(300, () => say(env, tokens, "alice", "@bob\nどうぞ"));
+  const [a, b, c] = await Promise.all([w, all, men]);
+  assert.deepEqual(a.j.posts.map((p) => p.id), [1]);
+  assert.deepEqual([b.j.latest_id, b.j.mentions], [1, []]);
+  assert.deepEqual(c.j.mentions.map((m) => m.id), [2]);
+  assert.ok(c.ms < 3000);
+});
+
+test("hold: a client that went away stops the checks", async () => {
+  const { env, tokens } = await fast();
+  let n = 0;
+  const prep = env.DB.prepare; env.DB.prepare = function (sql) { if (sql.includes("relay_rev")) n++; return prep.call(this, sql); };
+  const ac = new AbortController();
+  const r = handle(new Request(ORIGIN + "/board/watch?since=0&wait=30", { headers: { authorization: `Bearer ${tokens.bob}` }, signal: ac.signal }), env);
+  await later(100, async () => ac.abort());
+  await r;
+  const at = n; await later(200, async () => {});
+  assert.equal(n, at);
+});
+
+test("watch: relay changes and removals end the hold through relay_rev", async () => {
+  const { env, tokens } = await fast();
+  const r0 = (await call(env, "/board/watch?since=0", { token: tokens.bob })).j;
+  assert.deepEqual([r0.relay_rev, r0.waiting, r0.read, r0.posts], [0, [], {}, []]);
+  const w1 = timed(call(env, "/board/watch?since=0&wait=5&rev=0", { token: tokens.bob }));
+  await later(50, () => call(env, "/board/relay", { token: tokens.alice, method: "PUT", body: { kind: "cloud", target: SES } }));
+  const a = await w1; assert.equal(a.j.relay_rev, 1); assert.ok(a.ms < 3000);
+  const w2 = timed(call(env, "/board/watch?since=0&wait=5&rev=1", { token: tokens.bob }));
+  await later(50, () => call(env, "/board/relay", { token: tokens.alice, method: "DELETE" }));
+  const b = await w2; assert.equal(b.j.relay_rev, 2); assert.ok(b.ms < 3000);
+});
+
+test("waiting: only a session that names itself is recorded, and it expires", async () => {
+  const { env, tokens } = await fast();
+  await call(env, "/board/meta?since=0&wait=1", { token: tokens.alice });
+  await call(env, "/board/watch?since=0&wait=1", { token: tokens.bob });
+  assert.deepEqual((await call(env, "/board/watch?since=0", { token: tokens.bob })).j.waiting, []);
+  await call(env, `/board/meta?since=0&wait=1&as=${SES}`, { token: tokens.alice });
+  const w = (await call(env, "/board/watch?since=0", { token: tokens.bob })).j.waiting;
+  assert.deepEqual(w.map((x) => [x.participant, x.session]), [["alice", SES]]);
+  assert.equal(Date.parse(w[0].expires_at) - Date.parse(w[0].seen_at), 61_000);
+  env.DB.raw.prepare("UPDATE waiters SET expires_at = '2026-01-01T00:00:00.000Z'").run();
+  assert.deepEqual((await call(env, "/board/watch?since=0", { token: tokens.bob })).j.waiting, []);
+  await runScheduled(env);
+  assert.equal(env.DB.raw.prepare("SELECT count(*) AS n FROM waiters").get().n, 0);
+});
+
+test("read cursor: explicit, forward only, per participant; reading alone does not move it", async () => {
+  const { env, tokens } = await fast();
+  for (let i = 0; i < 3; i++) await say(env, tokens, "alice", `p${i}`);
+  const put = (t, last_read_id) => call(env, "/board/read", { token: tokens[t], method: "PUT", body: { last_read_id } });
+  await call(env, "/board?since=0", { token: tokens.bob });
+  const m0 = await call(env, "/board/meta?since=3", { token: tokens.bob });
+  assert.equal(m0.j.last_read_id, null);
+  assert.equal((await put("bob", 2)).j.last_read_id, 2);
+  assert.equal((await put("bob", 1)).j.last_read_id, 2);
+  for (const v of [4, -1, "x", null, 1.5]) assert.equal((await put("bob", v)).status, 400, String(v));
+  assert.equal((await call(env, "/board/meta?since=0", { token: tokens.bob })).j.last_read_id, 2);
+  const m = await rpc(env, tokens.dave, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "board_mark_read", arguments: { last_read_id: "3" } } });
+  assert.equal(m.j.result.structuredContent.last_read_id, 3);
+  assert.deepEqual((await call(env, "/board/watch?since=3", { token: tokens.alice })).j.read, { bob: 2, dave: 3 });
+  assert.deepEqual((await call(env, "/board/read", { token: tokens.alice })).j, { participant: "alice", last_read_id: null, updated_at: null });
+});
+
+test("hold: bad parameters are refused, and nothing opens without a token", async () => {
+  const { env, tokens } = await fast();
+  for (const p of ["/board/meta?since=0&wait=31", "/board/meta?since=0&wait=x", "/board/meta?since=0&for=all", "/board/meta?since=0&wait=1&as=evil", "/board/watch", "/board/watch?since=0&wait=31", "/board/watch?since=0&rev=x", "/board/watch?since=0&limit=0"]) {
+    assert.equal((await call(env, p, { token: tokens.bob })).status, 400, p);
+  }
+  assert.equal((await call(env, "/board/watch?since=0&wait=5")).status, 401);
 });
