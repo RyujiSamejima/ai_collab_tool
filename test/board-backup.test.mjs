@@ -13,6 +13,12 @@ const env={DB,FILES};const api=async(m,p,b,u="a",ct="application/json")=>{const 
 const up=async(c,post)=>{const f=(await api("POST","/board/files?name=n.txt",c,"a","text/plain")).j;if(post)await api("POST","/board",JSON.stringify({body:"f",files:[f.id]}));return f.id};
 const f1=await up("one",1),f2=await up("two",1),f3=await up("loose",0);await api("PUT","/board/notes/start",JSON.stringify({base_rev:0,type:"Guide",title:"T",description:"d",body:"v1"}));await api("PUT","/board/notes/start",JSON.stringify({base_rev:1,body:"v2"}));
 db.prepare("INSERT INTO reactions VALUES(1,'tool','👀',?)").run(t);{const c=db.prepare("SELECT name FROM pragma_table_info('pins') WHERE \"notnull\"=1 OR pk=1").all().map(x=>x.name);db.prepare(`INSERT INTO pins(${c}) VALUES(${c.map(()=>"?")})`).run(...c.map(x=>x==="post_id"?1:x==="pinned_by"?"a":t))}
+// 取り口・待機中は復元で空に、既読の位置は残す
+db.prepare("INSERT INTO file_downloads VALUES(?,?,?,?,?)").run("h","a",f1,t,t);db.prepare("INSERT INTO waiters VALUES(?,?,?,?)").run("cse_x","a",t,t);db.prepare("INSERT INTO read_cursors VALUES('a',7,?)").run(t);
+// 表が増えた時に、復元で空にするか残すかを決め忘れないための一覧
+const KEEP=["participants","posts","mentions","auth_failures","notify_cursor","files","pins","notes","note_revs","reactions","receivers","receiver_members","relay_log","read_cursors"];
+const WIPED=JSON.parse(readFileSync(TOOL,"utf8").match(/^const WIPE = (\[.*\]);$/m)[1]);
+assert.deepEqual(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(x=>x.name),[...KEEP,...WIPED].sort(),"全部の表を KEEP か WIPE に分ける");
 const UNDO=[["DELETE","/board/pins/1"],["DELETE","/board/reactions/1?emoji="+encodeURIComponent("👀")]];
 let race=0,corrupt=false,down=false,cfReq=0;
 srv=http.createServer(async(q,s)=>{const c=[];for await(const x of q)c.push(x);const b=Buffer.concat(c);
@@ -50,6 +56,7 @@ db.prepare("INSERT INTO reactions VALUES(5,'a','👀',?)").run(t);r=await run(["
 r=await run(["ledger","final"]);ok("取り直し",r.c===0,r.o);r=await run(["ledger"]);ok("次の普通の台帳で最後の扱いは消える",r.c===0&&!JSON.parse(readFileSync(R+"/ledger.json")).final_at,r.o);r=await run(["ledger","final"]);
 r=await run(["extract",g1,join(W,"x"),"full"]);ok("取り出し",r.c===0,r.o);const xd=join(W,"x");
 {const D=restore(xd),x=D.raw;ok("取り出した物: 消した添付を含まない・全表一致",readdirSync(xd+"/files").join()===f1&&JSON.stringify(x.prepare("SELECT * FROM posts").all())===JSON.stringify(db.prepare("SELECT * FROM posts WHERE id<=302").all())&&x.prepare("SELECT count(*) n FROM tokens").get().n===0);
+ {const c=q=>x.prepare(q).get().n;ok("前提: 取り口・待機中が写しに入っている",/INSERT INTO "file_downloads"/.test(readFileSync(xd+"/d1.sql","utf8"))&&/INSERT INTO "waiters"/.test(readFileSync(xd+"/d1.sql","utf8")));ok("取り口・待機中は空、既読の位置は残る",c("SELECT (SELECT count(*) FROM file_downloads)+(SELECT count(*) FROM waiters) n")===0&&c("SELECT last_read_id n FROM read_cursors WHERE participant='a'")===7)}
  ok("full でも昔の管理者は入れない",(await me(D,"old-admin@example.test")).s===401);const n=allow(D);ok("生きた添付は出る・消した添付は 410・投稿できる",await call(D,"GET","/board/files/"+f1,undefined,n)===200&&await call(D,"GET","/board/files/"+f2,undefined,n)===410&&await call(D,"POST","/board",'{"body":"x"}',n)===201)}
 // 台帳の欠落・破損・古い物
 const LP=R+"/ledger.json",HP=R+"/ledger-history.ndjson",good=readFileSync(LP),hist=readFileSync(HP,"utf8"),oldL=JSON.stringify({...JSON.parse(good),deleted_files:[]});

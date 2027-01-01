@@ -22,8 +22,8 @@ const GEN_RE = /^\d{8}T\d{6}Z$/;
 const FILE_ID_RE = /^f_[A-Za-z0-9_-]{16,40}$/;
 const NAME_RE = /^[a-z_][a-z0-9_]*$/;
 const P = { gen: join(ROOT || "", "gen"), blob: join(ROOT || "", "blobs"), ledger: join(ROOT || "", "ledger.json"), history: join(ROOT || "", "ledger-history.ndjson"), status: join(ROOT || "", "status.json"), lock: join(ROOT || "", "lock") };
-// 復元した時に中身を空にする表(古い認証・上げ口・待ち・起こし先)
-const WIPE = ["oauth_tokens", "oauth_codes", "oauth_grants", "oauth_clients", "oauth_device", "tokens", "file_uploads", "mcp_tasks", "relays"];
+// 復元した時に中身を空にする表(古い認証・上げ口・取り口・待ち・起こし先)。表を足したら、ここに入れるか残すかを test/board-backup.test.mjs で決める
+const WIPE = ["oauth_tokens", "oauth_codes", "oauth_grants", "oauth_clients", "oauth_device", "tokens", "file_uploads", "file_downloads", "mcp_tasks", "waiters", "relays"];
 const TRIGGERS = ["posts_no_update", "posts_no_delete", "note_revs_no_update", "note_revs_no_delete", "mentions_no_update", "mentions_no_delete", "posts_expand_mentions"];
 
 class Fail extends Error {} // 投稿に載せてよい、値を含まない文だけを入れる
